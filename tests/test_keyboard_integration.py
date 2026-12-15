@@ -252,7 +252,13 @@ class KeyboardEditingTest(unittest.TestCase):
         self.assertAlmostEqual(right.in_s, 4)
         self.assertAlmostEqual(right.start, -2)
         self.assertEqual(self.win.sel_v, 1)
-        self.assertEqual(len(self.win._history), 2)
+        # Speed and split are separate edits, even before the debounce fires.
+        self.assertEqual(len(self.win._history), 3)
+        self.win._on_undo()
+        self.assertEqual(len(self.win.video_clips), 2)
+        self.assertEqual(self.win.video_clips[0].speed, 2)
+        self.win._on_undo()
+        self.assertEqual(self.win.video_clips[0].speed, 1)
 
     def test_audio_reorder_and_undo(self):
         self.key(Gdk.KEY_j)

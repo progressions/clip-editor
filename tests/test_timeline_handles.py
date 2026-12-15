@@ -75,6 +75,13 @@ class TimelineHandlesTest(unittest.TestCase):
         self._drag(x1, y + h, 0, 0)
         self.timeline.on_transition.assert_called_once_with(0)
 
+    def test_cuts_follow_speed_track_and_unsorted_selection_order(self):
+        self.timeline.vclips = [
+            ClipInst(start=2, out_s=2), ClipInst(start=0, out_s=4, speed=2),
+            ClipInst(start=4, out_s=1, track=2), ClipInst(start=5, out_s=1, track=2),
+        ]
+        self.assertEqual(self.timeline._cuts(), [(1, 2), (2, 5)])
+
     def test_no_cut_marker_when_clips_do_not_touch(self):
         self.timeline.vclips[1].start = 6
         self.assertEqual(self.timeline._cuts(), [])

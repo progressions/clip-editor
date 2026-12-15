@@ -7,6 +7,19 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.19.1] — 2026-12-15
+
+### Changed
+
+- Timeline updates and export preparation run faster on large projects. Undo and redo reuse thumbnails and media information for unchanged files.
+
+### Fixed
+
+- Reopening a saved project preserves empty tracks. Undo now records changes to clip speed and output resolution.
+- Preview playback rejects stale renders, respects track boundaries at cuts and stops when the rendered video ends.
+- FFmpeg cancellation and timeouts work during silent encodes. Export progress uses the correct time units.
+- Saves and exports use separate temporary files for concurrent jobs. Exports protect source media and handle immediate pickup by Eagle.
+
 ## [0.19.0] — 2026-11-25
 
 ### Added
@@ -233,7 +246,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 - Initial packaged release of the native GTK clip editor for Buffer-safe H.264/AAC exports.
 
-[Unreleased]: https://github.com/progressions/clip-editor/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/progressions/clip-editor/compare/v0.19.1...HEAD
+[0.19.1]: https://github.com/progressions/clip-editor/compare/v0.19.0...v0.19.1
+[0.19.0]: https://github.com/progressions/clip-editor/compare/v0.18.1...v0.19.0
+[0.18.1]: https://github.com/progressions/clip-editor/compare/v0.18.0...v0.18.1
+[0.18.0]: https://github.com/progressions/clip-editor/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/progressions/clip-editor/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/progressions/clip-editor/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/progressions/clip-editor/compare/v0.14.2...v0.15.0

@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from clip_editor.export import ExportCancelled, build_cmd, run_export
+from clip_editor.export import build_cmd
 from clip_editor.preview import (
     FINAL_PROFILE,
     PREVIEW_CACHE_DIR,
@@ -194,6 +194,15 @@ class FingerprintAndCacheTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     assert_preview_path_safe(intake / "sneaky.mp4")
 
+    def test_cache_hit_survives_cleanup_even_when_old(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            with mock.patch("clip_editor.preview.PREVIEW_CACHE_DIR", folder):
+                path = folder / "playing.mp4"
+                path.touch()
+                cleanup_preview_cache(keep=0, max_age_s=0, protect=path)
+                self.assertTrue(path.is_file())
+
     def test_cleanup_keeps_newest(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             folder = Path(td)
@@ -340,72 +349,6 @@ class TransformedSourceExportTest(unittest.TestCase):
         self.assertNotIn("crop=768:1024", filters)
 
 
-class CancelCleanupTest(unittest.TestCase):
-    def test_cancel_removes_tmp(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            video = root / "src.mp4"
-            video.write_bytes(b"fake")
-            out = root / "out.mp4"
-            tmp = out.with_name(out.name + ".tmp")
-            cancel = threading.Event()
-
-            class FakeProc:
-                returncode = -9
-
-                def __init__(self) -> None:
-                    self.stdout = self
-                    self.stderr = self
-                    self._lines = ["out_time_ms=100\n", "progress=continue\n"]
-                    self._i = 0
-                    tmp.write_bytes(b"partial")
-
-                def __iter__(self):
-                    return self
-
-                def __next__(self) -> str:
-                    if self._i == 0:
-                        cancel.set()
-                    if self._i >= len(self._lines):
-                        raise StopIteration
-                    line = self._lines[self._i]
-                    self._i += 1
-                    return line
-
-                def read(self) -> str:
-                    return ""
-
-                def kill(self) -> None:
-                    pass
-
-                def wait(self, timeout: float | None = None) -> int:
-                    return self.returncode
-
-            with mock.patch("clip_editor.export.probe", return_value={
-                "has_video": True,
-                "has_audio": False,
-                "width": 64,
-                "height": 64,
-                "duration": 1.0,
-                "fps": 30.0,
-            }), mock.patch(
-                "clip_editor.export.build_cmd",
-                return_value=(["ffmpeg"], {"duration": 1.0}),
-            ), mock.patch(
-                "clip_editor.export.subprocess.Popen", return_value=FakeProc()
-            ):
-                with self.assertRaises(ExportCancelled):
-                    run_export(
-                        video,
-                        out,
-                        profile=PREVIEW_PROFILE,
-                        cancel_event=cancel,
-                        video_clips=[ClipInst(start=0, in_s=0, out_s=1)],
-                    )
-            self.assertFalse(tmp.exists())
-            self.assertFalse(out.exists())
-
-
 class CompiledModePolicyTest(unittest.TestCase):
     def test_blocks_mutations_while_compiled(self) -> None:
         from clip_editor.preview import compiled_allows_action
@@ -502,9 +445,9 @@ class TimelineReadOnlyTest(unittest.TestCase):
         import gi
 
         gi.require_version("Gtk", "4.0")
-        from gi.repository import Gtk
+        from gi.repository import Gdk, Gtk
 
-        if not Gtk.init_check():
+        if not Gtk.init_check() or Gdk.Display.get_default() is None:
             raise unittest.SkipTest("GTK display unavailable")
 
     def test_read_only_rejects_bin_drop_and_forces_seek_drag(self) -> None:

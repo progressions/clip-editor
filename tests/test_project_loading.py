@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from clip_editor.probe import which_ffmpeg
 from clip_editor.project import (
@@ -313,6 +314,39 @@ class ProjectLoadingTest(unittest.TestCase):
         with self.assertRaises(ProjectError):
             ensure_project_loadable(loaded)
 
+    def test_deleted_clips_stay_deleted_with_media_still_in_the_bin(self):
+        proj = self._rich_project()
+        proj.video_clips.clear()
+        proj.audio_clips.clear()
+        loaded = read_project(write_project(self.root / "empty.clip.json", proj))
+        self.assertEqual(loaded.media, proj.media)
+        self.assertEqual(loaded.video_clips, [])
+        self.assertEqual(loaded.audio_clips, [])
+
+    def test_malformed_values_do_not_create_partial_timelines(self):
+        for fields in ({"version": "oops"}, {"pan_x": []}, {"video_start": "inf"},
+                       {"video_clips": [{}, {"out_s": "bad"}]},
+                       {"audio_clips": [{"start": "NaN"}]}):
+            with self.subTest(fields=fields), self.assertRaises(ProjectError):
+                from_dict(fields)
+        path = self.root / "bad-encoding.clip.json"
+        path.write_bytes(b"\xff")
+        with self.assertRaises(ProjectError):
+            read_project(path)
+
+    def test_failed_save_keeps_previous_file_and_cleans_only_own_temp(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "saved.clip.json"
+            other = path.with_name(path.name + ".tmp")
+            path.write_bytes(b"previous")
+            other.write_bytes(b"another job")
+            with patch("clip_editor.project.os.replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    write_project(path, Project())
+            self.assertEqual(path.read_bytes(), b"previous")
+            self.assertEqual(other.read_bytes(), b"another job")
+            self.assertEqual(set(path.parent.iterdir()), {path, other})
+
     def test_unsupported_version_and_bad_json(self) -> None:
         with self.assertRaises(ProjectError):
             from_dict({"format": FORMAT, "version": VERSION + 10})
@@ -370,6 +404,9 @@ class ProjectLoadingTest(unittest.TestCase):
 
 class ProjectLoadingUITest(unittest.TestCase):
     def test_gtk_load_restores_timeline_and_resets_undo(self) -> None:
+        from clip_editor.ui import Gdk, Gtk
+        if not Gtk.init_check() or Gdk.Display.get_default() is None:
+            self.skipTest("GTK display unavailable")
         # Exercise real GTK media loading and application shutdown in a child;
         # a decoder left alive during process teardown must fail this test.
         script = r"""

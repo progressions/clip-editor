@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
+import stat
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -68,14 +71,35 @@ def _float(value: Any) -> float | None:
     if value is None or value == "N/A":
         return None
     try:
-        return float(value)
+        number = float(value)
+        return number if math.isfinite(number) else None
     except (TypeError, ValueError):
         return None
+
+
+def file_identity(path: Path) -> tuple[int, ...] | None:
+    """Version a local media file, including replacements preserving size and mtime."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
 
 
 def probe(path: Path) -> dict[str, Any]:
     """Return width, height, duration, codecs, has_audio, has_video."""
     path = Path(path).expanduser().resolve()
+    identity = file_identity(path)
+    if identity is None:
+        raise ProbeError(f"file not found: {path}")
+    # Gate checks and UI callers add their own fields. Never expose the cached dict.
+    return _probe_version(path, identity).copy()
+
+
+@lru_cache(maxsize=512)
+def _probe_version(path: Path, identity: tuple[int, ...]) -> dict[str, Any]:
     data = _run_ffprobe(path)
     v = _first_stream(data, "video")
     a = _first_stream(data, "audio")
@@ -110,7 +134,7 @@ def probe(path: Path) -> dict[str, Any]:
         "acodec": (a or {}).get("codec_name"),
         "has_video": v is not None,
         "has_audio": a is not None,
-        "size": path.stat().st_size,
+        "size": identity[-1],
     }
 
 

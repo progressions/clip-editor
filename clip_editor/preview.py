@@ -10,12 +10,15 @@ import hashlib
 import json
 import os
 import time
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
+from itertools import accumulate
 from pathlib import Path
 from typing import Any
 
 from clip_editor.aspects import dest_size, even, normalize_resolution
 from clip_editor.eagle import inbox_dir
+from clip_editor.probe import file_identity
 from clip_editor.project import (
     TRANSITION_NONE,
     ClipInst,
@@ -140,7 +143,7 @@ def has_touching_follower(
     if cut is None:
         return False
     for j, other in enumerate(video_clips):
-        if j == index:
+        if j == index or other.track != video_clips[index].track:
             continue
         dur = _dur_lookup(other, src_durs)
         t0, _t1, inn, out = _clip_used_range(other, dur)
@@ -234,6 +237,11 @@ def rebase_clips_for_window(
     return out
 
 
+def _media_digest(media: list[MediaItem]) -> str:
+    rows = [(m.id, m.kind, str(m.path.absolute()), file_identity(m.path)) for m in media]
+    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+
+
 def render_fingerprint(
     *,
     aspect: str,
@@ -248,15 +256,9 @@ def render_fingerprint(
     kind: str,
     window: tuple[float, float] | None = None,
     resolution: str = "medium",
+    _media_hash: str | None = None,
 ) -> str:
     """Stable hash of every field that changes the rendered pixels/audio."""
-    media_rows = []
-    for m in media:
-        try:
-            path = str(m.path.resolve())
-        except OSError:
-            path = str(m.path)
-        media_rows.append({"id": m.id, "kind": m.kind, "path": path})
     payload: dict[str, Any] = {
         "compositor_version": 3,
         "resolution": normalize_resolution(resolution),
@@ -270,7 +272,7 @@ def render_fingerprint(
         "window": None
         if window is None
         else [round(float(window[0]), 6), round(float(window[1]), 6)],
-        "media": media_rows,
+        "media": _media_hash or _media_digest(media),
         "video_clips": [
             {
                 "start": round(float(c.start), 6),
@@ -378,34 +380,41 @@ def clips_touching_window(
     return hit
 
 
-def _cut_has_transition(
-    video_clips: list[ClipInst],
-    cut_t: float,
-    src_durs: dict[str, float] | float,
-    *,
-    eps: float = 0.04,
-) -> bool:
-    """True if a clip ending at *cut_t* has an outgoing transition into a follower."""
-    for i, c in enumerate(video_clips):
-        _u0, u1, inn, out = _clip_used_range(c, _dur_lookup(c, src_durs))
-        if out <= inn + SEGMENT_MIN_S:
-            continue
-        if abs(u1 - cut_t) > eps:
-            continue
-        ttype, _tdur = normalize_transition(c.transition, c.transition_s)
-        if ttype == TRANSITION_NONE:
-            continue
-        if has_touching_follower(video_clips, i, src_durs, eps=eps):
-            return True
-    return False
+class _ClipRanges:
+    """Index source-clamped ranges once per refresh, in timeline order."""
 
+    def __init__(self, clips: list[ClipInst], src_durs: dict[str, float] | float):
+        self.rows = []
+        self.end = 0.05
+        for i, clip in enumerate(clips):
+            start, end, inn, out = _clip_used_range(clip, _dur_lookup(clip, src_durs))
+            self.end = max(self.end, end)
+            if out > inn + SEGMENT_MIN_S:
+                self.rows.append((start, end, i, clip))
+        self.rows.sort()
+        self.starts = [row[0] for row in self.rows]
+        self.max_ends = list(accumulate((row[1] for row in self.rows), max))
 
-def _render_pad_for_edge(
-    video_clips: list[ClipInst],
-    edge_t: float,
-    src_durs: dict[str, float] | float,
-) -> float:
-    return PREVIEW_PAD_S if _cut_has_transition(video_clips, edge_t, src_durs) else 0.0
+    def touching(self, a: float, b: float) -> list[ClipInst]:
+        # Discard whole prefixes/suffixes even for nested or out-of-order clips.
+        lo = bisect_right(self.max_ends, a + 0.001)
+        hi = bisect_left(self.starts, b - 0.001)
+        hits = [(i, c) for _, end, i, c in self.rows[lo:hi] if end > a + 0.001]
+        hits.sort()  # Preserve the original compositing priority.
+        return [c for _, c in hits]
+
+    def transition_cuts(self, eps: float = 0.04) -> list[float]:
+        cuts = []
+        for _, end, index, clip in self.rows:
+            if normalize_transition(clip.transition, clip.transition_s)[0] == TRANSITION_NONE:
+                continue
+            lo = bisect_left(self.starts, end - eps)
+            hi = bisect_right(self.starts, end + eps)
+            if any(self.rows[j][2] != index and self.rows[j][3].track == clip.track
+                   and abs(self.starts[j] - end) <= eps
+                   for j in range(lo, hi)):
+                cuts.append(end)
+        return sorted(cuts)
 
 
 def build_timeline_segments(
@@ -427,32 +436,41 @@ def build_timeline_segments(
     Gaps with no video stay off the bar (gray). Render windows grow by
     ``PREVIEW_PAD_S`` only at cuts that have an outgoing transition.
     """
-    times: list[float] = []
-    used: list[tuple[float, float]] = []
-    for c in video_clips:
-        u0, u1, inn, out = _clip_used_range(c, _dur_lookup(c, src_durs))
-        if out <= inn + SEGMENT_MIN_S or u1 <= u0 + SEGMENT_MIN_S:
-            continue
-        used.append((u0, u1))
-        times.extend((u0, u1))
+    video = _ClipRanges(video_clips, src_durs)
+    used = [(a, b) for a, b, _, _ in video.rows if b > a + SEGMENT_MIN_S]
     if not used:
         return []
-    bounds = _unique_times(times)
-    end = timeline_end(video_clips, src_durs, audio_clips)
+    audio = _ClipRanges(audio_clips, src_durs)
+    bounds = _unique_times([t for pair in used for t in pair])
+    end = max(video.end, audio.end)
+    cuts = video.transition_cuts()
+    media_hash = _media_digest(media)
+
+    def pad(edge: float) -> float:
+        i = bisect_left(cuts, edge)
+        if ((i and abs(cuts[i - 1] - edge) <= 0.04)
+                or (i < len(cuts) and abs(cuts[i] - edge) <= 0.04)):
+            return PREVIEW_PAD_S
+        return 0.0
+
     segs: list[TimelineSegment] = []
+    cursor = 0
+    covered_until = float("-inf")
     for a, b in zip(bounds, bounds[1:]):
         if b - a < SEGMENT_MIN_S:
             continue
-        if not any(u0 < b - 0.001 and u1 > a + 0.001 for u0, u1 in used):
+        while cursor < len(used) and used[cursor][0] < b - 0.001:
+            covered_until = max(covered_until, used[cursor][1])
+            cursor += 1
+        if covered_until <= a + 0.001:
             continue
-        pad0 = _render_pad_for_edge(video_clips, a, src_durs)
-        pad1 = _render_pad_for_edge(video_clips, b, src_durs)
+        pad0, pad1 = pad(a), pad(b)
         render_t0 = max(0.0, a - pad0)
         render_t1 = min(end, b + pad1)
         if render_t1 <= render_t0 + SEGMENT_MIN_S:
             render_t1 = min(end, render_t0 + SEGMENT_MIN_S + 0.1)
-        v_touch = clips_touching_window(video_clips, render_t0, render_t1, src_durs)
-        a_touch = clips_touching_window(audio_clips, render_t0, render_t1, src_durs)
+        v_touch = video.touching(render_t0, render_t1)
+        a_touch = audio.touching(render_t0, render_t1)
         fp = render_fingerprint(
             aspect=aspect,
             pan_x=pan_x,
@@ -464,6 +482,7 @@ def build_timeline_segments(
             audio_clips=a_touch,
             media=media,
             kind="seg",
+            _media_hash=media_hash,
             resolution=resolution,
             window=(render_t0, render_t1),
         )
@@ -483,10 +502,10 @@ def segment_at(
     timeline_t: float, segments: list[TimelineSegment]
 ) -> TimelineSegment | None:
     t = float(timeline_t)
-    for seg in segments:
-        if seg.t0 - 0.001 <= t < seg.t1 - 0.001:
-            return seg
-        if abs(t - seg.t1) <= 0.02 and seg is segments[-1]:
+    i = bisect_right(segments, t, key=lambda seg: seg.t0 - 0.001) - 1
+    if i >= 0:
+        seg = segments[i]
+        if t < seg.t1 - 0.001 or (i == len(segments) - 1 and abs(t - seg.t1) <= 0.02):
             return seg
     return None
 
@@ -535,22 +554,29 @@ def assert_preview_path_safe(path: Path) -> None:
 
 
 def cleanup_preview_cache(
-    *, keep: int = PREVIEW_CACHE_KEEP, max_age_s: float = 7 * 24 * 3600
+    *, keep: int = PREVIEW_CACHE_KEEP, max_age_s: float = 7 * 24 * 3600,
+    protect: Path | None = None,
 ) -> list[Path]:
     """Delete old previews; keep the newest ``keep`` mp4s. Returns removed paths."""
-    folder = preview_cache_dir()
-    files = [p for p in folder.glob("*.mp4") if p.is_file()]
-    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    folder = PREVIEW_CACHE_DIR
+    files = []
+    for path in folder.glob("*.mp4"):
+        try:
+            files.append((path.stat().st_mtime, path))
+        except OSError:
+            continue  # Another window may already have evicted this preview.
+    files.sort(reverse=True)
     removed: list[Path] = []
     now = time.time()
-    for i, path in enumerate(files):
-        stale_age = (now - path.stat().st_mtime) > max_age_s
+    for i, (mtime, path) in enumerate(files):
+        if path == protect:
+            continue
+        stale_age = (now - mtime) > max_age_s
         over_keep = i >= keep
         if not (stale_age or over_keep):
             continue
         try:
             path.unlink(missing_ok=True)
-            path.with_name(path.name + ".tmp").unlink(missing_ok=True)
             removed.append(path)
         except OSError:
             continue
