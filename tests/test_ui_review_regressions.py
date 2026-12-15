@@ -43,6 +43,33 @@ class ReviewWindowTest(unittest.TestCase):
         self.win._hist_i = -1
         self.win._checkpoint()
 
+    def test_speed_and_resolution_each_create_an_undo_step(self):
+        w = self.win
+        w.video_clips[0].speed = 2
+        w._checkpoint()
+        w.audio_clips[0].speed = .5
+        w._checkpoint()
+        w.resolution_buttons["2160"].set_active(True)
+        self.assertEqual(w.resolution, "2160")
+        w._on_undo()
+        self.assertEqual(w.resolution, "medium")
+        self.assertEqual(w.audio_clips[0].speed, .5)
+        w._on_undo()
+        self.assertEqual(w.audio_clips[0].speed, 1)
+        self.assertEqual(w.video_clips[0].speed, 2)
+        w._on_undo()
+        self.assertEqual(w.video_clips[0].speed, 1)
+
+    def test_finished_proxy_with_shorter_duration_stops_playback(self):
+        w = self.win
+        w._playthrough_playing = True
+        w.playing = True
+        with patch.object(w, "_vmedia", Mock()) as player, patch.object(w, "_stop") as stop:
+            player.get_error.return_value = None
+            player.get_ended.return_value = True
+            self.assertFalse(w._on_tick())
+            stop.assert_called_once()
+
     def test_audio_trim_uses_audio_values_and_undo_leaves_video_untouched(self):
         self.win._on_clip_select('audio', 0)
         self.assertEqual(self.win.clip_in_spin.get_value(), 3)

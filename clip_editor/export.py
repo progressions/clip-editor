@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import selectors
 import subprocess
 import threading
+import time
+import uuid
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -63,9 +66,8 @@ def _flatten_clips(
     ``t1 - t0`` is timeline length ``(sout - sinn) / speed``. Later clips
     overwrite earlier ones on overlap, matching playback.
     """
-    from clip_editor.project import clamp_clip_fades, normalize_fade_s
-
     segs: list[tuple] = []
+    latest_end = 0.0
     for c in clips:
         dur = _dur_for(c, src_dur)
         inn = max(0.0, float(c.in_s))
@@ -95,15 +97,22 @@ def _flatten_clips(
         if out <= inn + 0.04:
             continue
         mid = c.media_id or ""
-        ttype, tdur = normalize_transition(c.transition, c.transition_s)
-        fade_in_s, fade_out_s = clamp_clip_fades(
-            normalize_fade_s(c.fade_in_s),
-            normalize_fade_s(c.fade_out_s),
-            timeline_len,
-        )
-        nxt: list[tuple] = []
-        for row in segs:
+        ttype, tdur = TRANSITION_NONE, 0.0
+        if c.transition != TRANSITION_NONE:
+            ttype, tdur = normalize_transition(c.transition, c.transition_s)
+        fade_in_s = fade_out_s = 0.0
+        if c.fade_in_s or c.fade_out_s:
+            fade_in_s, fade_out_s = clamp_clip_fades(c.fade_in_s, c.fade_out_s, timeline_len)
+        # A chronological append cannot overwrite any earlier row. Track the
+        # furthest end, since the last inserted clip may be an earlier overlay.
+        append_only = t0 + 0.001 >= latest_end
+        latest_end = max(latest_end, t1)
+        nxt = segs if append_only else []
+        for row in (() if append_only else segs):
             st0, st1, sinn, sout, smid, sx, sy, scale = row[:8]
+            if st1 <= t0 + 0.001 or st0 >= t1 - 0.001:
+                nxt.append(row)
+                continue
             st_type = row[8] if len(row) > 8 else TRANSITION_NONE
             st_dur = row[9] if len(row) > 9 else 0.0
             st_speed = float(row[10]) if len(row) > 10 else 1.0
@@ -112,28 +121,6 @@ def _flatten_clips(
             st_volume = float(row[13]) if len(row) > 13 else 1.0
             st_reverse = bool(row[14]) if len(row) > 14 else False
             st_grain = normalize_grain_strength(row[15]) if len(row) > 15 else 0.0
-            if st1 <= t0 + 0.001 or st0 >= t1 - 0.001:
-                nxt.append(
-                    (
-                        st0,
-                        st1,
-                        sinn,
-                        sout,
-                        smid,
-                        sx,
-                        sy,
-                        scale,
-                        st_type,
-                        st_dur,
-                        st_speed,
-                        st_fi,
-                        st_fo,
-                        st_volume,
-                        st_reverse,
-                        st_grain,
-                    )
-                )
-                continue
             # Overlap remap in timeline space → source via this remnant's speed.
             if st0 < t0 - 0.001:
                 keep_tl = t0 - st0
@@ -211,8 +198,9 @@ def _flatten_clips(
 
 def _input_media_id(media: list[MediaItem], path: Path, kind: str) -> str:
     """Bind legacy inputs by path without colliding with existing bin ids."""
+    resolved = path.resolve()
     for item in media:
-        if item.kind == kind and item.path.resolve() == path.resolve():
+        if item.kind == kind and item.path.resolve() == resolved:
             return item.id
     mid = next_media_id(media)
     media.append(MediaItem(mid, path, kind))
@@ -263,6 +251,12 @@ def build_cmd(
     # Explicit timelines own their bounds. Legacy CLI/server arguments are
     # translated once, then use the same compositor as previews and effects.
     media = list(media or [])
+    # Validate before generating legacy ids so an offline clip cannot silently
+    # bind to the primary input just because it was assigned the same id.
+    known_ids = {item.id for item in media}
+    for clip in (video_clips or []) + (audio_clips or []):
+        if clip.media_id and clip.media_id not in known_ids:
+            raise ExportError(f"unknown timeline media id: {clip.media_id}")
     video_id = _input_media_id(media, video, "video")
     if video_clips is None:
         in_s = max(0.0, float(in_s or 0.0))
@@ -761,18 +755,16 @@ def _build_timeline_cmd(
 
     inputs: list[Path] = []
     idx_of: dict[str, int] = {}
+    input_index: dict[Path, int] = {}
 
     def add_input(mid: str) -> int:
         if mid in idx_of:
             return idx_of[mid]
-        item = by_id.get(mid)
-        path = item.path.resolve() if item is not None else Path(video)
-        for i, existing in enumerate(inputs):
-            if existing == path:
-                idx_of[mid] = i
-                return i
-        idx_of[mid] = len(inputs)
-        inputs.append(path)
+        path = by_id[mid].path.resolve()
+        if path not in input_index:
+            input_index[path] = len(inputs)
+            inputs.append(path)
+        idx_of[mid] = input_index[path]
         return idx_of[mid]
 
     for rows in vflats.values():
@@ -1038,18 +1030,12 @@ def _parse_progress_line(line: str) -> tuple[float | None, bool]:
     line = line.strip()
     if line == "progress=end":
         return None, True
-    if line.startswith("out_time_us="):
+    # FFmpeg emits the same microsecond count under both key names.
+    if line.startswith(("out_time_us=", "out_time_ms=")):
         try:
             us = int(line.split("=", 1)[1])
             if us >= 0:
                 return us / 1_000_000.0, False
-        except ValueError:
-            return None, False
-    if line.startswith("out_time_ms="):
-        try:
-            ms = int(line.split("=", 1)[1])
-            if ms >= 0:
-                return ms / 1000.0, False
         except ValueError:
             return None, False
     return None, False
@@ -1057,6 +1043,62 @@ def _parse_progress_line(line: str) -> tuple[float | None, bool]:
 
 class ExportCancelled(ExportError):
     """Raised when ``cancel_event`` is set during ``run_export``."""
+
+
+def _check_cancel(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise ExportCancelled("preview render cancelled")
+
+
+def _encode(cmd: list[str], duration: float, timeout: float,
+            cancel_event: threading.Event | None, progress: ProgressCb | None) -> None:
+    """Drain both pipes while enforcing a deadline even if FFmpeg goes silent."""
+    _check_cancel(cancel_event)
+    deadline = time.monotonic() + timeout
+    stderr = bytearray()
+    pending = b""
+    last = 0.0
+    with selectors.DefaultSelector() as streams, subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as proc:
+        try:
+            assert proc.stdout is not None and proc.stderr is not None
+            streams.register(proc.stdout, selectors.EVENT_READ)
+            streams.register(proc.stderr, selectors.EVENT_READ)
+            while streams.get_map() or proc.poll() is None:
+                _check_cancel(cancel_event)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ExportError(f"ffmpeg timed out after {timeout:g}s")
+                wait = min(remaining, 0.1)
+                if not streams.get_map():
+                    try:
+                        proc.wait(timeout=wait)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    continue
+                for key, _ in streams.select(wait):
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        streams.unregister(key.fd)
+                    elif key.fileobj is proc.stderr:
+                        stderr.extend(chunk[:8192 - len(stderr)])
+                    elif progress and duration > 0:
+                        *lines, pending = (pending + chunk).split(b"\n")
+                        pending = pending[:8192]
+                        for line in lines:
+                            now, _ = _parse_progress_line(line.decode("ascii", "replace"))
+                            if now is not None and now > last:
+                                progress(min(1.0, now / duration), "encoding")
+                                last = now
+        finally:
+            # Popen.__exit__ reaps the child, including on a callback failure.
+            if proc.poll() is None:
+                proc.kill()
+    _check_cancel(cancel_event)
+    if proc.returncode:
+        detail = stderr.decode("utf-8", "replace").strip()[:800]
+        raise ExportError(f"ffmpeg failed (exit {proc.returncode}): {detail}")
 
 
 def run_export(
@@ -1094,10 +1136,12 @@ def run_export(
     if not video.is_file():
         raise ExportError(f"video not found: {video}")
 
+    _check_cancel(cancel_event)
+    if out in (video, audio_p) or any(m.path.resolve() == out for m in media or []):
+        raise ExportError("export would overwrite source media")
     src = probe(video)
-    # Encode to *.mp4.tmp so eagle-inbox-watch never sees a half-written file
-    # (it skips .tmp). Then os.replace onto the final name.
-    tmp = out.with_name(out.name + ".tmp")
+    # Each job owns its temporary file even when a cancelled preview is retried.
+    tmp = out.with_name(f".{uuid.uuid4().hex}.mp4.tmp")
     cmd, meta = build_cmd(
         video,
         tmp,
@@ -1123,63 +1167,21 @@ def run_export(
         profile=profile or FINAL_PROFILE,
     )
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp.unlink(missing_ok=True)
     if progress:
         progress(0.0, "encoding")
-
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    err_box: list[str] = []
-
-    def _read_err() -> None:
-        try:
-            err_box.append(proc.stderr.read() if proc.stderr else "")
-        except OSError:
-            err_box.append("")
-
-    t = threading.Thread(target=_read_err, daemon=True)
-    t.start()
-    dest_dur = float(meta["duration"])
-    cancelled = False
     try:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            if cancel_event is not None and cancel_event.is_set():
-                cancelled = True
-                proc.kill()
-                break
-            now, ended = _parse_progress_line(line)
-            if now is not None and dest_dur > 0 and progress:
-                progress(min(1.0, now / dest_dur), "encoding")
-            if ended:
-                break
-        if not cancelled:
-            proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+        _encode(cmd, float(meta["duration"]), timeout, cancel_event, progress)
+        if not tmp.is_file() or not tmp.stat().st_size:
+            raise ExportError("ffmpeg produced no output")
+        gated = gate_h264(tmp)
+        if not gated.get("gate_ok"):
+            raise ExportError(gated.get("gate_reason") or "H.264 gate failed")
+        _check_cancel(cancel_event)
+        os.replace(tmp, out)
+    finally:
         tmp.unlink(missing_ok=True)
-        raise ExportError(f"ffmpeg timed out after {timeout:.0f}s") from None
-    t.join(timeout=5)
-    if cancelled or (cancel_event is not None and cancel_event.is_set()):
-        tmp.unlink(missing_ok=True)
-        raise ExportCancelled("preview render cancelled")
-    stderr = err_box[0] if err_box else ""
-    if proc.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
-        tmp.unlink(missing_ok=True)
-        raise ExportError(
-            f"ffmpeg failed (exit {proc.returncode}): {stderr.strip()[:800]}"
-        )
-
-    gated = gate_h264(tmp)
-    if not gated.get("gate_ok"):
-        tmp.unlink(missing_ok=True)
-        raise ExportError(gated.get("gate_reason") or "H.264 gate failed")
-    os.replace(tmp, out)
-    gated = gate_h264(out)
+    # Eagle may consume the file immediately after the atomic rename.
+    gated.update(path=str(out), name=out.name)
     if progress:
         progress(1.0, "done")
     return {

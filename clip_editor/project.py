@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -423,10 +424,20 @@ def _clips_from_data(
     present: bool,
 ) -> list[ClipInst]:
     raw = data.get(key)
-    if isinstance(raw, list) and raw:
-        clips = [c for c in (clip_from_dict(item) for item in raw) if c is not None]
-        if clips:
-            return clips
+    if isinstance(raw, list):
+        # An explicit empty track is an edit. Only legacy files without a
+        # clip list should infer a clip from the bound media path.
+        clips = []
+        for i, item in enumerate(raw):
+            clip = clip_from_dict(item)
+            if clip is None or not all(math.isfinite(n) for n in (
+                clip.start, clip.in_s, clip.out_s, clip.transform_x, clip.transform_y, clip.scale
+            )):
+                raise ProjectError(f"invalid {key} entry {i + 1}")
+            clips.append(clip)
+        return clips
+    if raw is not None:
+        raise ProjectError(f"expected a list for {key}")
     if not present:
         return []
     return [ClipInst(start=legacy_start, in_s=legacy_in, out_s=float(legacy_out or 0.0))]
@@ -639,6 +650,21 @@ def to_dict(proj: Project) -> dict:
 
 
 def from_dict(data: dict, *, origin: Path | None = None) -> Project:
+    try:
+        proj = _parse_project(data, origin=origin)
+    except ProjectError:
+        raise
+    except (TypeError, ValueError, OverflowError, OSError, RuntimeError) as exc:
+        raise ProjectError(f"invalid project data: {exc}") from exc
+    if not all(math.isfinite(n) for n in (
+        proj.pan_x, proj.pan_y, proj.in_s, proj.out_s, proj.video_start,
+        proj.audio_start, proj.audio_in, proj.audio_out
+    ) if n is not None):
+        raise ProjectError("invalid project timing or position")
+    return proj
+
+
+def _parse_project(data: dict, *, origin: Path | None) -> Project:
     if not isinstance(data, dict):
         raise ProjectError("project file is not a JSON object")
     fmt = data.get("format")
@@ -783,11 +809,11 @@ def read_project(path: Path) -> Project:
     path = Path(path).expanduser()
     try:
         raw = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         raise ProjectError(f"could not read {path}: {exc}") from exc
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ProjectError(f"invalid JSON in {path.name}: {exc}") from exc
     return from_dict(data, origin=path)
 
@@ -795,9 +821,12 @@ def read_project(path: Path) -> Project:
 def _atomic_write(path: Path, proj: Project) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     body = json.dumps(to_dict(proj), indent=2) + "\n"
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(body, encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.with_name(f".{uuid.uuid4().hex}.clip.json.tmp")
+    try:
+        tmp.write_text(body, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return path
 
 

@@ -6,8 +6,10 @@ import array
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -48,15 +50,13 @@ from clip_editor.preview import (
     compiled_allows_action,
     compiled_playhead_seconds,
     has_touching_follower,
-    mark_segments_green,
-    playback_source,
     preview_out_path,
     rebase_clips_for_window,
     render_fingerprint,
     segment_at,
     selected_cut_window,
 )
-from clip_editor.probe import ProbeError, probe, which_ffmpeg
+from clip_editor.probe import ProbeError, file_identity, probe, which_ffmpeg
 from clip_editor.ripple import (
     follower_indices,
     resolve_edge_hits,
@@ -1946,14 +1946,20 @@ class Timeline(Gtk.DrawingArea):
 
     def _cuts(self) -> list[tuple[int, float]]:
         """(outgoing clip index, cut time) for video clips with a touching follower."""
-        times = [self._clip_times(c, self._clip_src_dur(c, "v")) for c in self.vclips]
+        times = self._clip_times_list(self.vclips, "v")
+        starts: dict[int, list[tuple[float, int]]] = {}
+        for i, (start, _) in enumerate(times):
+            starts.setdefault(self.vclips[i].track, []).append((start, i))
+        for track in starts.values():
+            track.sort()
         cuts = []
-        for i, c in enumerate(self.vclips):
-            t1 = times[i][1]
-            for j, d in enumerate(self.vclips):
-                if j != i and d.track == c.track and abs(times[j][0] - t1) <= JOIN_EPS:
-                    cuts.append((i, t1))
-                    break
+        for i, (_, end) in enumerate(times):
+            track = starts[self.vclips[i].track]
+            lo = bisect_left(track, (end - JOIN_EPS,))
+            hi = bisect_right(track, (end + JOIN_EPS, len(times)))
+            if any(track[j][1] != i and abs(track[j][0] - end) <= JOIN_EPS
+                   for j in range(lo, hi)):
+                cuts.append((i, end))
         return cuts
 
     def cut_rect(self, index: int) -> Gdk.Rectangle | None:
@@ -2004,6 +2010,8 @@ class Timeline(Gtk.DrawingArea):
         for kind in kinds:
             clips = self.vclips if kind == "video" else self.aclips
             for i in range(len(clips) - 1, -1, -1):
+                if not (self._knob_visible(kind, i, "in") or self._knob_visible(kind, i, "out")):
+                    continue
                 box = self._clip_box(kind, i)
                 if box is None:
                     continue
@@ -2311,6 +2319,8 @@ class Timeline(Gtk.DrawingArea):
             if kind == "audio" and source:
                 continue
             for i in range(len(clips)):
+                if not (self._knob_visible(kind, i, "in") or self._knob_visible(kind, i, "out")):
+                    continue
                 box = self._clip_box(kind, i)
                 if box is None:
                     continue
@@ -2513,6 +2523,7 @@ class EditorWindow(Adw.ApplicationWindow):
         self.media_info: dict[str, dict] = {}
         self.media_thumbs: dict[str, GdkPixbuf.Pixbuf] = {}
         self._media_bin_ids: list[str] = []
+        self._media_versions: dict[str, tuple] = {}
         self._vmedia_path: Path | None = None
         self.aspect = "9:16"
         self.resolution = DEFAULT_RESOLUTION
@@ -2555,6 +2566,8 @@ class EditorWindow(Adw.ApplicationWindow):
         self._cache_segments: list[TimelineSegment] = []
         self._playthrough_path: Path | None = None
         self._playthrough_hash: str | None = None
+        self._playthrough_segments: set[TimelineSegment] = set()
+        self._reverse_proxy_current = False
         self._playthrough_playing = False
         self._play_after_render: float | None = None
         self._edit_vmedia_path: Path | None = None
@@ -3016,7 +3029,6 @@ class EditorWindow(Adw.ApplicationWindow):
             finally:
                 self._loading = False
             self._bind_audio(clips[self.sel_a].media_id)
-        self._sync_timeline_clips()
         self._refresh_fit()
         self._checkpoint()
         self._schedule_autosave()
@@ -3085,6 +3097,7 @@ class EditorWindow(Adw.ApplicationWindow):
             str(p.video) if p.video else "",
             str(p.audio) if p.audio else "",
             p.aspect,
+            p.resolution,
             round(float(p.pan_x), 4),
             round(float(p.pan_y), 4),
             round(float(p.in_s), 3),
@@ -3109,6 +3122,7 @@ class EditorWindow(Adw.ApplicationWindow):
                     round(float(c.fade_in_s), 3),
                     round(float(c.fade_out_s), 3),
                     round(float(c.volume), 4),
+                    c.playback_speed(),
                     c.reverse,
                 )
                 for c in p.video_clips
@@ -3123,6 +3137,7 @@ class EditorWindow(Adw.ApplicationWindow):
                     round(float(c.fade_in_s), 3),
                     round(float(c.fade_out_s), 3),
                     round(float(c.volume), 4),
+                    c.playback_speed(),
                     c.reverse,
                 )
                 for c in p.audio_clips
@@ -3390,6 +3405,14 @@ class EditorWindow(Adw.ApplicationWindow):
         self._refresh_media()
 
     def _install_media_list(self, items: list[MediaItem]) -> None:
+        # A trim/transform undo normally leaves the bin unchanged. Keep decoded
+        # thumbnails, pending visual jobs and GTK cards for the same file versions.
+        if self._applying_history and items == self.media and all(
+            m.id in self.media_info and m.id in self._media_versions
+            and self._media_versions[m.id] == self._visual_key(m.path)
+            for m in items
+        ):
+            return
         self._clear_visuals()
         self.media = []
         self.media_info = {}
@@ -3410,7 +3433,7 @@ class EditorWindow(Adw.ApplicationWindow):
             if src.kind == "video":
                 try:
                     self.media_thumbs[src.id] = _load_frame(src.path)
-                except (ProbeError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                except (OSError, ProbeError, subprocess.SubprocessError, GLib.Error):
                     pass
 
     def _apply_project(self, proj: Project) -> None:
@@ -4379,14 +4402,12 @@ class EditorWindow(Adw.ApplicationWindow):
         self.preview.set_safe_zones(self.btn_safe_zones.get_active() and supported)
 
     @staticmethod
-    def _visual_key(path: Path) -> tuple[str, int, int] | None:
-        try:
-            stat = path.stat()
-        except OSError:
-            return None
-        return str(path), stat.st_mtime_ns, stat.st_size
+    def _visual_key(path: Path) -> tuple | None:
+        identity = file_identity(path)
+        return (str(path), *identity) if identity is not None else None
 
     def _clear_visuals(self) -> None:
+        self._media_versions.clear()
         self.timeline.filmstrips.clear()
         self.timeline.waves.clear()
         running = self.__dict__.get("_visual_running", set())
@@ -4403,6 +4424,7 @@ class EditorWindow(Adw.ApplicationWindow):
         info = self.media_info.get(mid) or {}
         if item is None or (key := self._visual_key(item.path)) is None:
             return
+        self._media_versions[mid] = key
         cache = self.__dict__.setdefault("_visual_cache", {})
         if key in cache:
             strip, wave = cache[key]
@@ -4457,7 +4479,7 @@ class EditorWindow(Adw.ApplicationWindow):
         while len(cache) > 16:
             cache.pop(next(iter(cache)))
         for item in self.media:
-            if self._visual_key(item.path) != key:
+            if str(item.path) != key[0] or self._visual_key(item.path) != key:
                 continue
             if strip is not None:
                 self.timeline.filmstrips[item.id] = strip
@@ -5102,7 +5124,8 @@ class EditorWindow(Adw.ApplicationWindow):
         self._mark_compiled_stale_if_needed()
         self._refresh_media()
 
-    def _refresh_cache_bar(self) -> None:
+    def _refresh_cache_bar(self, *, just_rendered: bool = False) -> None:
+        self._reverse_proxy_current = False
         if not self.video_clips or not self.video_path:
             self._cache_segments = []
             self.timeline.set_cache_spans([])
@@ -5120,9 +5143,19 @@ class EditorWindow(Adw.ApplicationWindow):
             audio_offset=0.0,
             media=self.media,
         )
-        self.timeline.set_cache_spans(
-            [(s.t0, s.t1, s.is_green()) for s in self._cache_segments]
-        )
+        # Only the currently loaded proxy can supply frames. A marker from
+        # another render or another project does not make this file usable.
+        if just_rendered:
+            self._playthrough_segments = set(self._cache_segments)
+        available = self._proxy_exists()
+        if available and any(c.reverse for c in self.video_clips + self.audio_clips):
+            self._reverse_proxy_current = (
+                self._playthrough_hash == self._current_render_fingerprint(kind="play")
+            )
+        self.timeline.set_cache_spans([
+            (s.t0, s.t1, available and s in self._playthrough_segments)
+            for s in self._cache_segments
+        ])
         self._sync_compiled_preview_controls()
 
     def _refresh_media(self) -> None:
@@ -5345,43 +5378,6 @@ class EditorWindow(Adw.ApplicationWindow):
         self._schedule_autosave()
         self._schedule_checkpoint()
 
-    def _clip_used_end(self, clip: ClipInst, *, kind: str = "video") -> float:
-        if kind == "video":
-            fallback = float((self.video_info or {}).get("duration") or 0)
-        else:
-            fallback = float((self.audio_info or {}).get("duration") or 0)
-        dur = self._media_dur(clip.media_id) or fallback
-        inn = max(0.0, float(clip.in_s))
-        out = float(clip.out_s) if clip.out_s > inn else (dur if dur > inn else inn)
-        if dur > 0:
-            out = min(out, dur)
-        return float(clip.start) + out
-
-    def _clip_used_start(self, clip: ClipInst, *, kind: str = "video") -> float:
-        if kind == "video":
-            fallback = float((self.video_info or {}).get("duration") or 0)
-        else:
-            fallback = float((self.audio_info or {}).get("duration") or 0)
-        dur = self._media_dur(clip.media_id) or fallback
-        inn = max(0.0, float(clip.in_s))
-        out = float(clip.out_s) if clip.out_s > inn else (dur if dur > inn else inn)
-        if dur > 0:
-            out = min(out, dur)
-        if out <= inn:
-            return float(clip.start)
-        return float(clip.start) + inn
-
-    def _has_touching_video_follower(self, index: int) -> bool:
-        if not 0 <= index < len(self.video_clips):
-            return False
-        end = self._clip_used_end(self.video_clips[index])
-        for j, other in enumerate(self.video_clips):
-            if j == index:
-                continue
-            if abs(self._clip_used_start(other) - end) <= JOIN_EPS:
-                return True
-        return False
-
     def _transition_type_index(self, transition: str) -> int:
         mapping = {
             TRANSITION_NONE: 0,
@@ -5410,7 +5406,8 @@ class EditorWindow(Adw.ApplicationWindow):
         indices = self._selected_video_indices()
         clips = [self.video_clips[i] for i in indices]
         clip = clips[0] if clips else None
-        any_follower = any(self._has_touching_video_follower(i) for i in indices)
+        selected = set(indices)
+        any_follower = bool(selected) and any(i in selected for i, _ in self.timeline._cuts())
         enabled = (
             bool(clips)
             and not self.exporting
@@ -5744,7 +5741,7 @@ class EditorWindow(Adw.ApplicationWindow):
             if kind == "video":
                 try:
                     self.media_thumbs[mid] = _load_frame(path)
-                except (ProbeError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                except (OSError, ProbeError, subprocess.SubprocessError, GLib.Error):
                     pass
         if place is None:
             place = not self.video_clips if kind == "video" else True
@@ -5831,6 +5828,7 @@ class EditorWindow(Adw.ApplicationWindow):
                 clip.transform_x, clip.transform_y, clip.scale, w, h
             )
         self._refresh_crop()
+        self._refresh_cache_bar()
         self._checkpoint()
 
     def _on_resolution(self, btn: Gtk.ToggleButton, name: str) -> None:
@@ -6535,22 +6533,20 @@ class EditorWindow(Adw.ApplicationWindow):
         self._raw_layer_ids = tuple(id(clip) for clip in clips)
         self.preview.queue_draw()
 
-    def _cached_playback_available(self, timeline_t: float) -> bool:
-        """Whether this playhead position can safely use the baked proxy."""
+    def _proxy_exists(self) -> bool:
         path = self._playthrough_path
-        if path is None:
-            return False
         try:
-            if not path.is_file() or path.stat().st_size <= 0:
-                return False
+            return path is not None and path.is_file() and path.stat().st_size > 0
         except OSError:
             return False
-        if (any(c.reverse for c in self.video_clips + self.audio_clips)
-                and self._playthrough_hash == self._current_render_fingerprint(kind="play")):
-            # Use the full proxy through video gaps too: detached reversed
-            # soundtrack clips can continue across those gaps.
+
+    def _cached_playback_available(self, timeline_t: float) -> bool:
+        if not self._proxy_exists():
+            return False
+        # Detached reversed audio may continue through picture gaps.
+        if self._reverse_proxy_current:
             return True
-        return playback_source(timeline_t, self._cache_segments) == "cache"
+        return segment_at(timeline_t, self._cache_segments) in self._playthrough_segments
 
     def _show_playthrough(self, timeline_t: float, *, start_media: bool) -> bool:
         """Play the baked timeline proxy at 1:1. Same Play control; no lock."""
@@ -6566,38 +6562,11 @@ class EditorWindow(Adw.ApplicationWindow):
         self.preview.set_transform(0.0, 0.0, 1.0, dw, dh)
         self.preview.set_blank(False)
         self.preview.set_media(self._vmedia)
-        m = self._vmedia
-        # Gtk.Picture is video-only; playthrough audio is ffplay/mpv on this file.
-        m.set_muted(True)
-        m.set_volume(0.0)
-        offset = max(0.0, float(timeline_t))
+        self._vmedia.set_muted(True)
         self._playthrough_playing = True
-
-        def go(*_a: object) -> bool:
-            try:
-                m.seek(int(offset * 1_000_000))
-            except GLib.Error:
-                pass
-            if start_media:
-                m.play()
-            else:
-                m.pause()
-            self.preview.queue_draw()
-            return False
-
-        if start_media:
-            self._clip_playing = True
-        if m.is_prepared():
-            go()
-        else:
-            if self._prep_handler:
-                try:
-                    m.disconnect(self._prep_handler)
-                except (TypeError, RuntimeError):
-                    pass
-            self._prep_handler = m.connect("notify::prepared", go)
-            if start_media:
-                m.play()
+        self._clip_playing = start_media
+        self._play_media_at(timeline_t, start_media=start_media)
+        self.preview.queue_draw()
         return True
 
     def _apply_timeline_frame(
@@ -6931,6 +6900,17 @@ class EditorWindow(Adw.ApplicationWindow):
         self._begin_timeline_play(t)
 
     def _on_tick(self) -> bool:
+        # Transitions shorten a proxy and audio can extend beyond the picture.
+        # Its final timestamp may never reach the editable timeline's end.
+        if (self._compiled_mode or self._playthrough_playing) and self._vmedia is not None:
+            error = self._vmedia.get_error()
+            if error or self._vmedia.get_ended():
+                self._stop()
+                if error:
+                    self._set_status(str(error))
+                else:
+                    self.timeline.set_playhead(self._program_end())
+                return False
         if self._compiled_mode:
             t = self._compiled_timeline_t()
             end = self._program_end()
@@ -6983,7 +6963,8 @@ class EditorWindow(Adw.ApplicationWindow):
             self._start_preview_audio(t)
             return True
         vdur = float((self.video_info or {}).get("duration") or 0)
-        vclip = self._video_at(t)
+        visible = self._videos_at(t)
+        vclip = visible[-1] if visible else None
         prev_v = getattr(self, "_video_play_clip", None)
         if vclip is None:
             self._video_play_clip = None
@@ -6991,7 +6972,7 @@ class EditorWindow(Adw.ApplicationWindow):
         elif not self._clip_playing:
             self._video_play_clip = vclip
             self._apply_timeline_frame(t, start_media=True)
-        elif tuple(id(c) for c in self._videos_at(t)) != self._raw_layer_ids:
+        elif tuple(id(c) for c in visible) != self._raw_layer_ids:
             self._video_play_clip = vclip
             self._apply_timeline_frame(t, start_media=True)
         elif vclip is not prev_v:
@@ -7147,12 +7128,18 @@ class EditorWindow(Adw.ApplicationWindow):
             self._preview_cancel.set()
             self._set_status("Cancelling preview render…")
 
+    def _preview_progress(self, generation: int, pct: float) -> bool:
+        if generation == self._preview_generation and self._preview_rendering:
+            self.progress.set_fraction(pct)
+        return False
+
     def _abandon_preview_render(self) -> None:
         """Cancel preview work and make any queued completion callback stale."""
         if self._preview_rendering:
             self._preview_cancel.set()
         self._preview_generation += 1
         self._preview_rendering = False
+        self._play_after_render = None
 
     def _on_back_edit_preview(self, *_args: object) -> None:
         self._exit_compiled_preview()
@@ -7251,10 +7238,10 @@ class EditorWindow(Adw.ApplicationWindow):
             self._play_after_render = None
             return
         fingerprint = self._current_render_fingerprint(kind="play")
-        out = preview_out_path(fingerprint, "play")
         try:
+            out = preview_out_path(fingerprint, "play")
             assert_preview_path_safe(out)
-        except ValueError as exc:
+        except (OSError, ValueError) as exc:
             self._set_status(str(exc))
             self._play_after_render = None
             return
@@ -7285,16 +7272,14 @@ class EditorWindow(Adw.ApplicationWindow):
         if prim is not None:
             video = prim.path
         cancel_event = self._preview_cancel
-        segs = list(self._cache_segments)
 
         def progress(pct: float, _state: str) -> None:
-            GLib.idle_add(self.progress.set_fraction, pct)
+            GLib.idle_add(self._preview_progress, generation, pct)
 
         def work() -> None:
             err: BaseException | None = None
-            result: dict | None = None
             try:
-                result = run_export(
+                run_export(
                     video,
                     out,
                     audio=audio,
@@ -7313,7 +7298,7 @@ class EditorWindow(Adw.ApplicationWindow):
                     progress=progress,
                     cancel_event=cancel_event,
                 )
-            except (ExportCancelled, ExportError, ProbeError, OSError) as exc:
+            except (ExportError, ProbeError, OSError, ValueError) as exc:
                 err = exc
 
             def done() -> bool:
@@ -7323,18 +7308,21 @@ class EditorWindow(Adw.ApplicationWindow):
                 self._sync_compiled_preview_controls()
                 play_at = self._play_after_render
                 self._play_after_render = None
-                if err is not None:
+                if cancel_event.is_set() or err is not None:
                     self.progress.set_fraction(0)
-                    if isinstance(err, ExportCancelled):
+                    if cancel_event.is_set() or isinstance(err, ExportCancelled):
                         self._set_status("Preview render cancelled")
                     else:
                         self._set_status(str(err))
                     return False
-                mark_segments_green(segs)
+                if fingerprint != self._current_render_fingerprint(kind="play"):
+                    self.progress.set_fraction(0)
+                    self._set_status("Preview discarded because the project changed")
+                    return False
                 self._playthrough_path = out
                 self._playthrough_hash = fingerprint
-                self._refresh_cache_bar()
-                cleanup_preview_cache()
+                self._refresh_cache_bar(just_rendered=True)
+                cleanup_preview_cache(protect=out)
                 self.progress.set_fraction(1)
                 self._set_status("Preview ready")
                 if play_at is not None:
@@ -7353,7 +7341,7 @@ class EditorWindow(Adw.ApplicationWindow):
         # Native GTK playback only runs forwards. Reuse the rendered timeline
         # for reversed clips so video, linked sound, and transitions agree.
         if any(c.reverse for c in self.video_clips + self.audio_clips):
-            if (self._playthrough_path is None or not self._playthrough_path.exists()
+            if (not self._proxy_exists()
                     or self._playthrough_hash != self._current_render_fingerprint(kind="play")):
                 self._play_after_render = t
                 self._start_playthrough_render()
@@ -7406,20 +7394,20 @@ class EditorWindow(Adw.ApplicationWindow):
                 self._set_status("Nothing to preview in that cut window")
                 return
         fingerprint = self._current_render_fingerprint(kind=kind, window=window)
-        out = preview_out_path(fingerprint, kind)
         try:
+            out = preview_out_path(fingerprint, kind)
             assert_preview_path_safe(out)
-        except ValueError as exc:
+        except (OSError, ValueError) as exc:
             self._set_status(str(exc))
             return
-        if out.is_file() and out.stat().st_size > 0:
+        if out.is_file():
             try:
                 info = probe(out)
                 dur = float(info.get("duration") or 0.0)
             except ProbeError:
                 dur = 0.0
             if dur > 0.04:
-                cleanup_preview_cache()
+                cleanup_preview_cache(protect=out)
                 self._enter_compiled_preview(
                     out, kind=kind, fingerprint=fingerprint, duration=dur, window=window
                 )
@@ -7457,7 +7445,7 @@ class EditorWindow(Adw.ApplicationWindow):
             video = prim.path
 
         def progress(pct: float, _state: str) -> None:
-            GLib.idle_add(self.progress.set_fraction, pct)
+            GLib.idle_add(self._preview_progress, generation, pct)
 
         def work() -> None:
             try:
@@ -7489,7 +7477,7 @@ class EditorWindow(Adw.ApplicationWindow):
                     window,
                     generation,
                 )
-            except (ExportCancelled, ExportError, ProbeError, OSError) as exc:
+            except (ExportError, ProbeError, OSError, ValueError) as exc:
                 GLib.idle_add(
                     self._compiled_preview_done,
                     None,
@@ -7515,17 +7503,21 @@ class EditorWindow(Adw.ApplicationWindow):
             return False
         self._preview_rendering = False
         self._sync_compiled_preview_controls()
-        if err is not None:
+        if self._preview_cancel.is_set() or err is not None:
             self.progress.set_fraction(0)
-            if isinstance(err, ExportCancelled):
+            if self._preview_cancel.is_set() or isinstance(err, ExportCancelled):
                 self._set_status("Preview render cancelled")
             else:
                 self._set_status(str(err))
             return False
+        if fingerprint != self._current_render_fingerprint(kind=kind, window=window):
+            self.progress.set_fraction(0)
+            self._set_status("Preview discarded because the project changed")
+            return False
         assert result is not None
         path = Path(result["out"])
         dur = float((result.get("meta") or {}).get("duration") or 0.0)
-        cleanup_preview_cache()
+        cleanup_preview_cache(protect=path)
         self.progress.set_fraction(1)
         self._enter_compiled_preview(
             path, kind=kind, fingerprint=fingerprint, duration=dur, window=window
@@ -7594,7 +7586,7 @@ class EditorWindow(Adw.ApplicationWindow):
                     progress=progress,
                 )
                 GLib.idle_add(self._export_done, result, None)
-            except (ExportError, ProbeError, OSError) as exc:
+            except (ExportError, ProbeError, OSError, ValueError) as exc:
                 GLib.idle_add(self._export_done, None, exc)
 
         threading.Thread(target=work, daemon=True).start()
@@ -7721,6 +7713,9 @@ def run(
     open_audios: list[str | Path] | None = None,
     new_project: bool = False,
 ) -> int:
+    if not Gtk.init_check() or Gdk.Display.get_default() is None:
+        print("Clip Editor requires a GTK display", file=sys.stderr)
+        return 1
     Adw.init()
     apply_omarchy_theme()
     argv = ["clip-editor"]
