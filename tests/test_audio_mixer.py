@@ -128,7 +128,7 @@ class AudioMixerWindowTest(unittest.TestCase):
         self.assertEqual(rendered.copy().volume, 4)
         self.assertEqual(self.win._preview_audio_specs(1)[0][3], 4)
 
-    def test_volume_edit_resumes_playback_and_compiled_preview_blocks_edits(self):
+    def test_volume_edit_resumes_playback_and_preview_render_blocks_edits(self):
         self.win.use_video_soundtrack = False
         self.win._place_clip('audio', 0, 'a')
         self.win.playing = True
@@ -136,11 +136,11 @@ class AudioMixerWindowTest(unittest.TestCase):
              patch.object(self.win, '_begin_timeline_play') as resume:
             self.win.audio_volume_spins[1].set_value(50)
             resume.assert_called_once_with(2.5)
-        self.win._compiled_mode = True
+        self.win._preview_rendering = True
         self.win.audio_volume_spins[1].set_value(20)
         self.assertEqual(self.win.audio_track_volumes[1], .5)
         self.assertFalse(self.win.audio_volume_spins[1].get_sensitive())
-        self.win._compiled_mode = False
+        self.win._preview_rendering = False
 
     def test_live_mixer_applies_both_gains_without_automatic_attenuation(self):
         self.win.use_video_soundtrack = False

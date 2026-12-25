@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-from clip_editor.cli_paths import cli_flag_path, cli_flag_paths
+from clip_editor.cli_paths import cli_flag_paths
 from clip_editor.__main__ import build_parser
 
 
@@ -34,14 +34,9 @@ class CliFlagPathsTest(unittest.TestCase):
 
     def test_missing_flag(self) -> None:
         self.assertEqual(cli_flag_paths(["gui", "--new"], "--video"), [])
-        self.assertIsNone(cli_flag_path(["gui"], "--video"))
 
     def test_flag_without_value_ignored(self) -> None:
         self.assertEqual(cli_flag_paths(["gui", "--video"], "--video"), [])
-
-    def test_first_path_helper(self) -> None:
-        args = ["--video", "one.mp4", "--video", "two.mp4"]
-        self.assertEqual(cli_flag_path(args, "--video"), Path("one.mp4"))
 
     def test_argparse_append_video(self) -> None:
         p = build_parser()

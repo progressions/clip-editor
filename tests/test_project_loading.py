@@ -20,13 +20,18 @@ from clip_editor.project import (
     MediaItem,
     Project,
     ProjectError,
-    ensure_project_loadable,
     from_dict,
     media_load_errors,
     read_project,
     to_dict,
     write_project,
 )
+
+
+def ensure_project_loadable(proj: Project) -> None:
+    errors = media_load_errors(proj)
+    if errors:
+        raise ProjectError("; ".join(errors))
 
 
 def _make_media(td: Path) -> tuple[Path, Path, Path]:

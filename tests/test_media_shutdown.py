@@ -29,7 +29,7 @@ class MediaShutdownTest(unittest.TestCase):
             _closed=False, _shutdown_handler=1, _ckpt_src=0,
             get_application=Mock(return_value=Mock()),
             _abandon_preview_render=Mock(), _stop=Mock(),
-            _reset_compiled_preview_flags=Mock(), _flush_autosave=Mock(),
+            _flush_autosave=Mock(),
             _dispose_media=Mock(), _on_theme_change=Mock(), _clear_visuals=Mock(),
         )
         self.assertFalse(EditorWindow._on_close(win))

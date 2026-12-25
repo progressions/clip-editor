@@ -140,14 +140,6 @@ def cairo_rgb(
     return _hex_rgb(PALETTE.get(name, "")) or fallback
 
 
-def cairo_on_rgb(name: str) -> tuple[float, float, float]:
-    """Readable label color for text drawn on palette color `name`."""
-    color = PALETTE.get(name, "")
-    if not color:
-        return (1.0, 1.0, 1.0)
-    return _hex_rgb(_on_color(color)) or (1.0, 1.0, 1.0)
-
-
 def build_css(colors: dict[str, str]) -> tuple[bytes, str]:
     """Return (css, mode) for `colors`, and refresh PALETTE."""
     mode = (colors.get("mode") or colors.get("theme_type") or "dark").lower()

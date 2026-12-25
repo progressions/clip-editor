@@ -37,9 +37,6 @@ class CropRect:
     w: int
     h: int
 
-    def as_ffmpeg(self) -> str:
-        return f"crop={self.w}:{self.h}:{self.x}:{self.y}"
-
 
 @dataclass(frozen=True, slots=True)
 class SourcePlacement:

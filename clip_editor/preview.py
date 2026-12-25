@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import time
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
@@ -339,16 +338,6 @@ class TimelineSegment:
             return False
 
 
-def mark_segments_green(segments: list[TimelineSegment]) -> None:
-    """Record that these ranges were covered by a successful preview bake."""
-    preview_cache_dir()
-    for seg in segments:
-        try:
-            seg.marker_path.write_text("", encoding="utf-8")
-        except OSError:
-            continue
-
-
 def _unique_times(values: list[float], *, eps: float = 0.001) -> list[float]:
     if not values:
         return []
@@ -358,26 +347,6 @@ def _unique_times(values: list[float], *, eps: float = 0.001) -> list[float]:
         if t - out[-1] > eps:
             out.append(t)
     return out
-
-
-def clips_touching_window(
-    clips: list[ClipInst],
-    t0: float,
-    t1: float,
-    src_durs: dict[str, float] | float,
-    *,
-    eps: float = 0.001,
-) -> list[ClipInst]:
-    """Clips whose used range overlaps ``[t0, t1)``."""
-    a, b = float(t0), float(t1)
-    hit: list[ClipInst] = []
-    for c in clips:
-        u0, u1, inn, out = _clip_used_range(c, _dur_lookup(c, src_durs))
-        if out <= inn + SEGMENT_MIN_S:
-            continue
-        if u1 > a + eps and u0 < b - eps:
-            hit.append(c)
-    return hit
 
 
 class _ClipRanges:
@@ -510,20 +479,6 @@ def segment_at(
     return None
 
 
-def playback_source(
-    timeline_t: float, segments: list[TimelineSegment]
-) -> str:
-    """``cache`` if the playhead sits in a green segment, else ``edit``."""
-    seg = segment_at(timeline_t, segments)
-    if seg is not None and seg.is_green():
-        return "cache"
-    return "edit"
-
-
-def dirty_segments(segments: list[TimelineSegment]) -> list[TimelineSegment]:
-    return [s for s in segments if not s.is_green()]
-
-
 def preview_cache_dir() -> Path:
     PREVIEW_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     return PREVIEW_CACHE_DIR
@@ -589,22 +544,6 @@ def cleanup_preview_cache(
         except OSError:
             continue
     return removed
-
-
-def extract_xfade_signature(filter_complex: str) -> list[tuple[str, str]]:
-    """``(transition_name, duration)`` pairs from an ffmpeg filter graph."""
-    import re
-
-    return re.findall(
-        r"xfade=transition=([A-Za-z0-9_]+):duration=([0-9.]+)",
-        filter_complex or "",
-    )
-
-
-def extract_acrossfade_signature(filter_complex: str) -> list[str]:
-    import re
-
-    return re.findall(r"acrossfade=d=([0-9.]+)", filter_complex or "")
 
 
 # Actions that mutate the project or timeline while compiled preview is active.

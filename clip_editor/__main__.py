@@ -1,4 +1,4 @@
-"""CLI: export, serve, selftest."""
+"""CLI: export, gui, selftest."""
 
 from __future__ import annotations
 
@@ -150,13 +150,6 @@ def cmd_export(args: argparse.Namespace) -> int:
         },
     }
     print(json.dumps(printable, indent=2))
-    return 0
-
-
-def cmd_serve(args: argparse.Namespace) -> int:
-    from clip_editor.server import serve
-
-    serve(host=args.host, port=args.port, open_browser=args.open)
     return 0
 
 
@@ -419,12 +412,6 @@ def build_parser() -> argparse.ArgumentParser:
     e = sub.add_parser("export", help="encode one file")
     _add_export_args(e)
     e.set_defaults(func=cmd_export)
-
-    s = sub.add_parser("serve", help="(legacy) Chromium window, not used")
-    s.add_argument("--host", default="127.0.0.1")
-    s.add_argument("--port", type=int, default=8765)
-    s.add_argument("--open", action="store_true", help="launch Chromium --app")
-    s.set_defaults(func=cmd_serve)
 
     g = sub.add_parser("gui", help="native GTK window")
     g.add_argument(

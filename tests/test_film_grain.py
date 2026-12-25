@@ -162,7 +162,7 @@ class GrainWindowTest(unittest.TestCase):
         self.assertEqual(self.win.video_clips[0].grain_strength, 0)
 
     def test_command_requires_video_selection_and_obeys_rendering_locks(self):
-        for state in ('audio', 'unselected', 'rendering', 'exporting', 'compiled'):
+        for state in ('audio', 'unselected', 'rendering', 'exporting'):
             with self.subTest(state=state):
                 self.win.sel_v, self.win.sel_vs = 0, {0}
                 self.win.sel_kind = 'audio' if state == 'audio' else 'video'
@@ -170,11 +170,10 @@ class GrainWindowTest(unittest.TestCase):
                     self.win.sel_v, self.win.sel_vs = -1, set()
                 self.win._preview_rendering = state == 'rendering'
                 self.win.exporting = state == 'exporting'
-                self.win._compiled_mode = state == 'compiled'
                 self.command('grain 25')
                 self.assertEqual([c.grain_strength for c in self.win.video_clips], [0, 0])
                 self.assertEqual(len(self.win._history), 1)
-        self.win._compiled_mode = self.win._preview_rendering = self.win.exporting = False
+        self.win._preview_rendering = self.win.exporting = False
 
     def test_invalid_command_reports_usage_without_editing(self):
         for text in ('grain', 'grain -1', 'grain 101', 'grain 1.5', 'grain bad'):
@@ -184,17 +183,15 @@ class GrainWindowTest(unittest.TestCase):
                 self.assertEqual([c.grain_strength for c in self.win.video_clips], [0, 0])
                 self.assertEqual(len(self.win._history), 1)
 
-    def test_audio_selection_rendering_and_compiled_mode_block_grain(self):
-        for state in ('audio', 'rendering', 'compiled'):
+    def test_audio_selection_and_rendering_block_grain(self):
+        for state in ('audio', 'rendering'):
             with self.subTest(state=state):
                 self.win.sel_kind = 'audio' if state == 'audio' else 'video'
                 self.win._preview_rendering = state == 'rendering'
-                self.win._compiled_mode = state == 'compiled'
                 self.win._sync_grain_controls()
                 self.assertFalse(self.win.grain_scale.get_sensitive())
                 self.win.grain_scale.set_value(60)
                 self.assertEqual(self.win.video_clips[0].grain_strength, 0)
-        self.win._compiled_mode = False
         self.win._preview_rendering = False
 
 

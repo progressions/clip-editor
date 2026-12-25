@@ -237,12 +237,6 @@ class ClipInst:
         t0 = float(self.start) + inn
         return t0, t0 + self.timeline_len(src_dur)
 
-    def effective_fades(self, src_dur: float = 0.0) -> tuple[float, float]:
-        """Return clamped ``(fade_in_s, fade_out_s)`` for this clip's timeline length."""
-        return clamp_clip_fades(
-            self.fade_in_s, self.fade_out_s, self.timeline_len(src_dur)
-        )
-
     def copy(self) -> ClipInst:
         return ClipInst(
             start=self.start,
@@ -796,13 +790,6 @@ def media_load_errors(proj: Project) -> list[str]:
                     f"{label} clip {i + 1} references {item.kind} media {mid!r}"
                 )
     return errors
-
-
-def ensure_project_loadable(proj: Project) -> None:
-    """Raise ``ProjectError`` when media/clip bindings are not safe to open."""
-    errors = media_load_errors(proj)
-    if errors:
-        raise ProjectError("; ".join(errors))
 
 
 def read_project(path: Path) -> Project:
