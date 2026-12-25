@@ -23,9 +23,3 @@ def cli_flag_paths(args: list[str], flag: str) -> list[Path]:
             continue
         i += 1
     return out
-
-
-def cli_flag_path(args: list[str], flag: str) -> Path | None:
-    """First value for *flag*, or None."""
-    paths = cli_flag_paths(args, flag)
-    return paths[0] if paths else None

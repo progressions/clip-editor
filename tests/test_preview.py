@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import tempfile
 import threading
 import unittest
@@ -15,12 +16,7 @@ from clip_editor.preview import (
     assert_preview_path_safe,
     build_timeline_segments,
     cleanup_preview_cache,
-    dirty_segments,
-    extract_acrossfade_signature,
-    extract_xfade_signature,
     has_touching_follower,
-    mark_segments_green,
-    playback_source,
     preview_out_path,
     proxy_dest_size,
     rebase_clips_for_window,
@@ -42,6 +38,17 @@ def _filter_complex(cmd: list[str]) -> str:
         if part == "-filter_complex" and i + 1 < len(cmd):
             return cmd[i + 1]
     return ""
+
+
+def _xfade_signature(filter_complex: str) -> list[tuple[str, str]]:
+    return re.findall(
+        r"xfade=transition=([A-Za-z0-9_]+):duration=([0-9.]+)",
+        filter_complex or "",
+    )
+
+
+def _acrossfade_signature(filter_complex: str) -> list[str]:
+    return re.findall(r"acrossfade=d=([0-9.]+)", filter_complex or "")
 
 
 class SelectedCutWindowTest(unittest.TestCase):
@@ -297,12 +304,12 @@ class SharedGraphTest(unittest.TestCase):
             )
 
         self.assertEqual(
-            extract_xfade_signature(_filter_complex(final_cmd)),
-            extract_xfade_signature(_filter_complex(preview_cmd)),
+            _xfade_signature(_filter_complex(final_cmd)),
+            _xfade_signature(_filter_complex(preview_cmd)),
         )
         self.assertEqual(
-            extract_acrossfade_signature(_filter_complex(final_cmd)),
-            extract_acrossfade_signature(_filter_complex(preview_cmd)),
+            _acrossfade_signature(_filter_complex(final_cmd)),
+            _acrossfade_signature(_filter_complex(preview_cmd)),
         )
         self.assertEqual(preview_meta["dest"]["width"], proxy_dest_size("9:16")[0])
         self.assertIn("veryfast", preview_cmd)
@@ -483,22 +490,21 @@ class TimelineReadOnlyTest(unittest.TestCase):
         from clip_editor.ui import EditorWindow
 
         cancel = threading.Event()
+        progress = mock.Mock()
         state = SimpleNamespace(
             _preview_rendering=True,
             _preview_cancel=cancel,
             _preview_generation=4,
+            progress=progress,
         )
         EditorWindow._abandon_preview_render(state)
         self.assertTrue(cancel.is_set())
         self.assertFalse(state._preview_rendering)
         self.assertEqual(state._preview_generation, 5)
 
-        # A queued callback from the abandoned generation must have no effect.
-        self.assertFalse(
-            EditorWindow._compiled_preview_done(
-                state, None, RuntimeError("stale"), "full", "hash", None, 4
-            )
-        )
+        # A queued progress callback from the abandoned generation must have no effect.
+        self.assertFalse(EditorWindow._preview_progress(state, 4, 0.5))
+        progress.set_fraction.assert_not_called()
 
 
 def _seg_kwargs(**extra: object) -> dict:
@@ -566,15 +572,7 @@ class TimelineRenderCacheTest(unittest.TestCase):
         segs2 = build_timeline_segments(video_clips=[a, b2], **_seg_kwargs())
         self.assertNotEqual(segs[0].fingerprint, segs2[0].fingerprint)
 
-    def test_playback_source_cache_vs_edit(self) -> None:
-        clips = [ClipInst(start=0.0, in_s=0.0, out_s=2.0, media_id="a")]
-        segs = build_timeline_segments(video_clips=clips, **_seg_kwargs())
-        self.assertEqual(playback_source(0.5, segs), "edit")
-        with mock.patch.object(type(segs[0]), "is_green", return_value=True):
-            self.assertEqual(playback_source(0.5, segs), "cache")
-            self.assertEqual(playback_source(3.0, segs), "edit")
-
-    def test_segment_at_and_dirty(self) -> None:
+    def test_segment_at(self) -> None:
         clips = [
             ClipInst(start=0.0, in_s=0.0, out_s=1.0, media_id="a"),
             ClipInst(start=1.0, in_s=0.0, out_s=1.0, media_id="b"),
@@ -582,15 +580,6 @@ class TimelineRenderCacheTest(unittest.TestCase):
         segs = build_timeline_segments(video_clips=clips, **_seg_kwargs())
         self.assertIs(segment_at(0.2, segs), segs[0])
         self.assertIs(segment_at(1.2, segs), segs[1])
-        self.assertEqual(dirty_segments(segs), segs)
-
-    def test_mark_green_uses_marker_not_mp4(self) -> None:
-        clips = [ClipInst(start=0.0, in_s=0.0, out_s=1.0, media_id="a")]
-        segs = build_timeline_segments(video_clips=clips, **_seg_kwargs())
-        self.assertFalse(segs[0].is_green())
-        mark_segments_green(segs)
-        self.assertTrue(segs[0].is_green())
-        segs[0].marker_path.unlink(missing_ok=True)
 
     def test_rebase_preserves_speed(self) -> None:
         clips = [ClipInst(start=0.0, in_s=0.0, out_s=4.0, speed=2.0)]

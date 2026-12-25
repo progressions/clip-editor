@@ -104,12 +104,12 @@ class ReviewWindowTest(unittest.TestCase):
         self.assertEqual(self.win.video_clips[0].in_s, 1)
 
     def test_trim_controls_lock_for_preview_and_linked_soundtrack(self):
-        self.win._compiled_mode = True
+        self.win._preview_rendering = True
         self.win._sync_clip_trim_controls()
         self.assertFalse(self.win.clip_in_spin.get_sensitive())
         self.win.clip_in_spin.set_value(5)
         self.assertEqual(self.win.video_clips[0].in_s, 1)
-        self.win._compiled_mode = False
+        self.win._preview_rendering = False
         self.win.audio_clips = []
         self.win.use_video_soundtrack = True
         self.win._sync_timeline_clips()

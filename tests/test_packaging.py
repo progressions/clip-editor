@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import os
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from clip_editor.eagle import inbox_dir
-from clip_editor.server import _pick_native
 from clip_editor.theme import PALETTE, build_css
 
 
@@ -31,13 +29,6 @@ class InstalledRuntimeTest(unittest.TestCase):
 
             with patch.dict(os.environ, env, clear=True):
                 self.assertEqual(inbox_dir(), (root / "incoming").resolve())
-
-    def test_native_picker_does_not_set_a_source_checkout_cwd(self) -> None:
-        completed = subprocess.CompletedProcess([], 1, "", "")
-        with patch("clip_editor.server.subprocess.run", return_value=completed) as run:
-            self.assertIsNone(_pick_native("video"))
-
-        self.assertNotIn("cwd", run.call_args.kwargs)
 
     def test_accent_foreground_is_derived_from_accent_luminance(self) -> None:
         # libadwaita does not re-derive --accent-fg-color from an overridden

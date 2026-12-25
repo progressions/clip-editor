@@ -47,14 +47,9 @@ from clip_editor.preview import (
     assert_preview_path_safe,
     build_timeline_segments,
     cleanup_preview_cache,
-    compiled_allows_action,
-    compiled_playhead_seconds,
-    has_touching_follower,
     preview_out_path,
-    rebase_clips_for_window,
     render_fingerprint,
     segment_at,
-    selected_cut_window,
 )
 from clip_editor.probe import ProbeError, file_identity, probe, which_ffmpeg
 from clip_editor.ripple import (
@@ -943,18 +938,6 @@ class Timeline(Gtk.DrawingArea):
         t0 = c.start + inn
         return t0, t0 + (out - inn) / speed
 
-    def _video_used(self) -> tuple[float, float]:
-        c = self._vclip()
-        if c is None:
-            return 0.0, 0.0
-        return self._clip_used(c, self._clip_src_dur(c, "v"))
-
-    def _audio_used(self) -> tuple[float, float]:
-        c = self._aclip()
-        if c is None:
-            return 0.0, 0.0
-        return self._clip_used(c, self._clip_src_dur(c, "a"))
-
     def _vclip(self, idx: int | None = None) -> ClipInst | None:
         i = self._drag_index if idx is None and self._drag_mode.startswith("video") else idx
         if i is None:
@@ -1049,38 +1032,6 @@ class Timeline(Gtk.DrawingArea):
         return (x0 + self._EDGE) < x < (x1 - self._EDGE) or (
             x1 - x0 <= 2 * self._EDGE and x0 - 2 <= x <= x1 + 2
         )
-
-    def _video_times(self, idx: int | None = None) -> tuple[float, float]:
-        c = self._vclip(idx)
-        if c is None:
-            return 0.0, 0.0
-        return self._clip_times(c, self._clip_src_dur(c, "v"))
-
-    def _audio_times(self, idx: int | None = None) -> tuple[float, float]:
-        c = self._aclip(idx)
-        if c is None:
-            return 0.0, 0.0
-        return self._clip_times(c, self._clip_src_dur(c, "a"))
-
-    def _hit_lane_clip(
-        self, x: float, y: float, clips: list[ClipInst], lane: str, lane_y: float
-    ) -> tuple[int, str]:
-        if not self._in_lane(y, lane_y):
-            return -1, ""
-        edge_hits: list[tuple[int, str, float, float]] = []
-        for i in range(len(clips)):
-            t0, t1 = self._clip_times(clips[i], self._clip_src_dur(clips[i], lane))
-            edge = self._hit_edge(x, y, t0, t1, lane_y)
-            if edge:
-                edge_hits.append((i, edge, t0, t1))
-        resolved = resolve_edge_hits(edge_hits)
-        if resolved is not None:
-            return resolved
-        for i in range(len(clips) - 1, -1, -1):
-            t0, t1 = self._clip_times(clips[i], self._clip_src_dur(clips[i], lane))
-            if self._hit_clip(x, y, t0, t1, lane_y):
-                return i, "body"
-        return -1, ""
 
     def _hit_video(self, x: float, y: float) -> bool:
         i, part = self._hit_kind(x, y, "video")
@@ -2556,13 +2507,6 @@ class EditorWindow(Adw.ApplicationWindow):
         self._preview_cancel = threading.Event()
         self._preview_generation = 0
         self._project_warnings: list[str] = []
-        self._compiled_mode = False
-        self._compiled_stale = False
-        self._compiled_path: Path | None = None
-        self._compiled_hash: str | None = None
-        self._compiled_kind: str = ""
-        self._compiled_duration = 0.0
-        self._compiled_window: tuple[float, float] | None = None
         self._cache_segments: list[TimelineSegment] = []
         self._playthrough_path: Path | None = None
         self._playthrough_hash: str | None = None
@@ -2570,7 +2514,6 @@ class EditorWindow(Adw.ApplicationWindow):
         self._reverse_proxy_current = False
         self._playthrough_playing = False
         self._play_after_render: float | None = None
-        self._edit_vmedia_path: Path | None = None
         self.playing = False
         self._vmedia: Gtk.MediaFile | None = None
         self._preview_proc: subprocess.Popen[bytes] | None = None
@@ -2660,15 +2603,9 @@ class EditorWindow(Adw.ApplicationWindow):
         self._redo_action.set_enabled(False)
         self.add_action(self._redo_action)
 
-    def _editing_locked(self) -> bool:
-        return bool(self._compiled_mode)
-
-    def _guard_edit(self, action: str = "edit") -> bool:
+    def _guard_edit(self, _action: str = "edit") -> bool:
         """Return True if the edit action may proceed."""
-        if compiled_allows_action(action, compiled_mode=self._editing_locked()):
-            return True
-        self._set_status("Rendered preview — editing locked")
-        return False
+        return True
 
     def _show_command_line(self) -> None:
         self.command_entry.set_text("")
@@ -3151,13 +3088,11 @@ class EditorWindow(Adw.ApplicationWindow):
         )
 
     def _update_history_actions(self) -> None:
-        locked = self._editing_locked()
         if self._undo_action is not None:
-            self._undo_action.set_enabled(not locked and self._hist_i > 0)
+            self._undo_action.set_enabled(self._hist_i > 0)
         if self._redo_action is not None:
             self._redo_action.set_enabled(
-                not locked
-                and self._hist_i >= 0
+                self._hist_i >= 0
                 and self._hist_i < len(self._history) - 1
             )
 
@@ -3184,8 +3119,7 @@ class EditorWindow(Adw.ApplicationWindow):
 
     def _on_preview_pan(self, dx: float, dy: float) -> None:
         clip = self._preview_drag_clip
-        if (clip is None or clip is not self._selected_video_clip()
-                or self._busy_rendering() or self._editing_locked()):
+        if clip is None or clip is not self._selected_video_clip() or self._busy_rendering():
             return
         x, y, scale = self._preview_drag_origin
         ux, uy = self._preview_drag_units
@@ -3224,7 +3158,7 @@ class EditorWindow(Adw.ApplicationWindow):
         self._schedule_autosave()
 
     def _checkpoint(self, *_args: object) -> None:
-        if self._loading or self._applying_history or self._editing_locked():
+        if self._loading or self._applying_history:
             return
         if self._ckpt_src:
             GLib.source_remove(self._ckpt_src)
@@ -3247,7 +3181,7 @@ class EditorWindow(Adw.ApplicationWindow):
         self._update_history_actions()
 
     def _schedule_checkpoint(self) -> None:
-        if self._loading or self._applying_history or self._editing_locked():
+        if self._loading or self._applying_history:
             return
         if self._ckpt_src:
             GLib.source_remove(self._ckpt_src)
@@ -3441,8 +3375,6 @@ class EditorWindow(Adw.ApplicationWindow):
         was_loading = self._loading
         self._loading = True
         self._abandon_preview_render()
-        if self._compiled_mode:
-            self._reset_compiled_preview_flags()
         self._stop()
         try:
             self._install_media_list(proj.media)
@@ -3601,7 +3533,6 @@ class EditorWindow(Adw.ApplicationWindow):
         self._clear_visuals()
         self._abandon_preview_render()
         self._stop()
-        self._reset_compiled_preview_flags()
         self.media = []
         self.media_info = {}
         self.media_thumbs = {}
@@ -4257,7 +4188,7 @@ class EditorWindow(Adw.ApplicationWindow):
         loading = self._loading
         self._loading = True
         try:
-            enabled = clip is not None and not linked and not self._busy_rendering() and not self._editing_locked()
+            enabled = clip is not None and not linked and not self._busy_rendering()
             duration = self._media_dur(clip.media_id) if clip is not None else 0.0
             self.clip_in_spin.set_value(clip.in_s if clip else 0)
             self.clip_out_spin.set_value((clip.out_s or duration) if clip else 0)
@@ -4627,8 +4558,6 @@ class EditorWindow(Adw.ApplicationWindow):
         return max(0.0, float(self.audio_info["duration"]) - self._audio_start())
 
     def _program_end(self) -> float:
-        if self._compiled_mode:
-            return max(0.05, float(self._compiled_duration))
         ends = [0.05]
         for c in self.video_clips:
             dur = self._media_dur(c.media_id) or float(
@@ -4676,8 +4605,6 @@ class EditorWindow(Adw.ApplicationWindow):
         widget.add_controller(dt)
 
     def _on_drop_enter(self, *_args: object) -> Gdk.DragAction:
-        if self._editing_locked():
-            return Gdk.DragAction(0)
         return Gdk.DragAction.COPY
 
     def _on_close(self, *_args: object) -> bool:
@@ -4693,7 +4620,6 @@ class EditorWindow(Adw.ApplicationWindow):
             self._shutdown_handler = 0
         self._abandon_preview_render()
         self._stop()
-        self._reset_compiled_preview_flags()
         if self._ckpt_src:
             GLib.source_remove(self._ckpt_src)
             self._ckpt_src = 0
@@ -4736,7 +4662,7 @@ class EditorWindow(Adw.ApplicationWindow):
         info = (self.media_info.get(clip.media_id) or self.video_info or {}) if clip else {}
         self.preview.selected_source_size = (int(info.get("width") or 0), int(info.get("height") or 0))
         self.preview.queue_draw()
-        enabled = clip is not None and not self._editing_locked()
+        enabled = clip is not None
         controls = (
             self.transform_x_spin,
             self.transform_y_spin,
@@ -4807,7 +4733,7 @@ class EditorWindow(Adw.ApplicationWindow):
         self._loading = True
         try:
             clips = self._volume_target_clips()
-            locked = self._busy_rendering() or self._editing_locked()
+            locked = self._busy_rendering()
             self.audio_volume_spins["clip"].set_value(clips[0].volume * 100 if clips else 100)
             self.audio_volume_spins["clip"].set_sensitive(bool(clips) and not locked)
             for track in (1, 2):
@@ -4876,7 +4802,7 @@ class EditorWindow(Adw.ApplicationWindow):
             )
             self.reverse_check.set_active(bool(clips) and clips[0].reverse)
             self.reverse_check.set_sensitive(
-                bool(clips) and not self._busy_rendering() and not self._editing_locked()
+                bool(clips) and not self._busy_rendering()
             )
         finally:
             self._loading = loading
@@ -4911,7 +4837,7 @@ class EditorWindow(Adw.ApplicationWindow):
         self._sync_reverse_control()
         self._sync_grain_controls()
         clips = self._speed_target_clips()
-        enabled = bool(clips) and not self.exporting and not self._editing_locked()
+        enabled = bool(clips) and not self.exporting
         was_loading = self._loading
         self._loading = True
         try:
@@ -4975,7 +4901,7 @@ class EditorWindow(Adw.ApplicationWindow):
             strengths = [normalize_grain_strength(c.grain_strength) for c in clips]
             self.grain_scale.set_value(strengths[0] if strengths else 0)
             self.grain_scale.set_sensitive(
-                bool(clips) and not self._busy_rendering() and not self._editing_locked()
+                bool(clips) and not self._busy_rendering()
             )
             if strengths and max(strengths) - min(strengths) > 0.001:
                 self.grain_hint.set_text(
@@ -5030,16 +4956,6 @@ class EditorWindow(Adw.ApplicationWindow):
         self.export_name.set_tooltip_text(str(path))
 
     def _sync_timeline_clips(self) -> None:
-        if self._compiled_mode:
-            self._invalidate_compiled_preview_if_stale()
-            if not self._compiled_mode:
-                return
-            self._sync_transform_controls()
-            self._sync_transition_controls()
-            self._sync_audio_volume_controls()
-            self._sync_fade_controls()
-            self._sync_compiled_preview_controls()
-            return
         vname = self.video_path.name if self.video_path else ""
         vdur = float((self.video_info or {}).get("duration") or 0)
         if self.follow_in.get_active() and self.audio_clips and self.video_clips:
@@ -5121,7 +5037,6 @@ class EditorWindow(Adw.ApplicationWindow):
         self._sync_audio_volume_controls()
         self._sync_fade_controls()
         self._sync_compiled_preview_controls()
-        self._mark_compiled_stale_if_needed()
         self._refresh_media()
 
     def _refresh_cache_bar(self, *, just_rendered: bool = False) -> None:
@@ -5408,11 +5323,7 @@ class EditorWindow(Adw.ApplicationWindow):
         clip = clips[0] if clips else None
         selected = set(indices)
         any_follower = bool(selected) and any(i in selected for i, _ in self.timeline._cuts())
-        enabled = (
-            bool(clips)
-            and not self.exporting
-            and not self._editing_locked()
-        )
+        enabled = bool(clips) and not self.exporting
         was_loading = self._loading
         self._loading = True
         try:
@@ -5432,9 +5343,7 @@ class EditorWindow(Adw.ApplicationWindow):
             self.transition_spin.set_sensitive(
                 enabled and self.transition_type.get_selected() > 0
             )
-            if self._editing_locked():
-                self.transition_hint.set_text("Rendered preview — editing locked")
-            elif not clips:
+            if not clips:
                 self.transition_hint.set_text("Select a video clip")
             elif len(clips) > 1:
                 note = f"{len(clips)} clips selected"
@@ -5506,7 +5415,7 @@ class EditorWindow(Adw.ApplicationWindow):
     def _sync_fade_controls(self) -> None:
         clips = self._selected_fade_clips()
         clip = clips[0] if clips else None
-        enabled = bool(clips) and not self.exporting and not self._editing_locked()
+        enabled = bool(clips) and not self.exporting
         was_loading = self._loading
         self._loading = True
         try:
@@ -5527,9 +5436,7 @@ class EditorWindow(Adw.ApplicationWindow):
                 src = float(durs.get(clip.media_id) or 0.0)
                 dur = clip.timeline_len(src)
                 efi, efo = clamp_clip_fades(fi, fo, dur)
-                if self._editing_locked():
-                    self.fade_hint.set_text("Rendered preview — editing locked")
-                elif len(clips) > 1:
+                if len(clips) > 1:
                     self.fade_hint.set_text(f"{len(clips)} clips selected")
                 elif (fi > 0 and abs(efi - fi) > 0.01) or (fo > 0 and abs(efo - fo) > 0.01):
                     parts = []
@@ -5666,19 +5573,6 @@ class EditorWindow(Adw.ApplicationWindow):
         dropped = self._paths_from_drop(value)
         if not dropped:
             return False
-        if self._editing_locked():
-            # Opening a project file is allowed (exits compiled mode via apply).
-            projects = [
-                p
-                for p in dropped
-                if p.name.endswith(".clip.json") or self._looks_like_project(p)
-            ]
-            if not projects:
-                self._set_status("Rendered preview — editing locked")
-                return True
-            for p in projects:
-                self._load_project_file(p)
-            return True
         video_ext = {".mp4", ".mov", ".webm", ".mkv", ".m4v"}
         audio_ext = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".opus"}
         for p in dropped:
@@ -5846,20 +5740,6 @@ class EditorWindow(Adw.ApplicationWindow):
         self._refresh_crop()
         self._refresh_cache_bar()
         self._apply_timeline_frame(self.timeline.playhead, start_media=False)
-        self._checkpoint()
-
-    def _set_in(self, *_args: object) -> None:
-        if not self._guard_edit("set_in_out"):
-            return
-        self.in_spin.set_value(self._playhead())
-        self._refresh_fit()
-        self._checkpoint()
-
-    def _set_out(self, *_args: object) -> None:
-        if not self._guard_edit("set_in_out"):
-            return
-        self.out_spin.set_value(self._playhead())
-        self._refresh_fit()
         self._checkpoint()
 
     def _on_video_move(self, index: int, start: float, done: bool) -> None:
@@ -6245,27 +6125,6 @@ class EditorWindow(Adw.ApplicationWindow):
         end = self._program_end()
         value = min(max(0.0, float(value)), end)
         self.clock.set_text(f"{value:.2f} / {end:.2f}")
-        if self._compiled_mode:
-            # Compiled A/V come from one MediaFile; keep edit ffplay/mpv silent.
-            self._stop_preview_audio()
-            if self._vmedia is not None:
-                self.preview.set_blank(False)
-                self.preview.set_media(self._vmedia)
-                self._vmedia.set_muted(False)
-                self._vmedia.set_volume(1.0)
-                try:
-                    self._vmedia.seek(int(value * 1_000_000))
-                except GLib.Error:
-                    pass
-                if self.playing:
-                    self._vmedia.play()
-                else:
-                    self._vmedia.pause()
-            if self.playing:
-                self._play_t0 = value
-                self._play_mono = time.monotonic()
-            self.timeline.set_playhead(value)
-            return
         self._apply_timeline_frame(value, start_media=self.playing)
         if not self.playing:
             return
@@ -6580,7 +6439,7 @@ class EditorWindow(Adw.ApplicationWindow):
             if not t0 <= timeline_t < t1:
                 timeline_t = max(0, t0)
                 self.timeline.set_playhead(timeline_t)
-        if edit_clip is None and not self._compiled_mode and self._cached_playback_available(timeline_t):
+        if edit_clip is None and self._cached_playback_available(timeline_t):
             if self._show_playthrough(timeline_t, start_media=start_media):
                 return
         self._playthrough_playing = False
@@ -6617,9 +6476,6 @@ class EditorWindow(Adw.ApplicationWindow):
             self.preview.queue_draw()
 
     def _start_preview_audio(self, timeline_t: float) -> None:
-        if self._compiled_mode:
-            self._stop_preview_audio()
-            return
         self._stop_preview_audio()
         begins = self._audio_begins_at()
         if self._playthrough_playing and self._playthrough_path is not None:
@@ -6810,22 +6666,16 @@ class EditorWindow(Adw.ApplicationWindow):
             self._seek_audio_src = 0
         if self._vmedia is not None:
             self._vmedia.pause()
-        if self._compiled_mode:
-            if self._vmedia is not None:
-                self.preview.set_blank(False)
-                self.preview.set_media(self._vmedia)
-                self.preview.queue_draw()
+        t = self.timeline.playhead
+        clip = self._video_at(t)
+        if clip is None or self._vmedia is None:
+            self.preview.set_blank(True)
         else:
-            t = self.timeline.playhead
-            clip = self._video_at(t)
-            if clip is None or self._vmedia is None:
-                self.preview.set_blank(True)
-            else:
-                # Keep the paused MediaFile on screen. Clearing it falls back
-                # to the opening still (first frame).
-                self.preview.set_blank(False)
-                self.preview.set_media(self._vmedia)
-                self.preview.queue_draw()
+            # Keep the paused MediaFile on screen. Clearing it falls back
+            # to the opening still (first frame).
+            self.preview.set_blank(False)
+            self.preview.set_media(self._vmedia)
+            self.preview.queue_draw()
         if self._tick is not None:
             GLib.source_remove(self._tick)
             self._tick = None
@@ -6839,53 +6689,8 @@ class EditorWindow(Adw.ApplicationWindow):
             return None
         return int(ts)
 
-    def _compiled_timeline_t(self) -> float:
-        return compiled_playhead_seconds(
-            playing=self.playing,
-            duration=self._compiled_duration,
-            media_timestamp_us=self._compiled_media_timestamp_us(),
-            play_t0=self._play_t0,
-            play_mono=self._play_mono,
-            now_mono=time.monotonic(),
-            paused_playhead=self.timeline.playhead,
-        )
-
     def _on_play(self, *_args: object) -> None:
         if self._busy_rendering():
-            return
-        if self._compiled_mode:
-            if self._vmedia is None:
-                return
-            if self.playing:
-                self._stop()
-                return
-            end = self._program_end()
-            t = self.timeline.playhead
-            if t >= end - 0.04:
-                t = 0.0
-            self._play_t0 = t
-            self._play_mono = time.monotonic()
-            # Never mix edit-preview ffplay/mpv with compiled MediaFile audio.
-            self._stop_preview_audio()
-            self._audio_pending = False
-            self.preview.set_blank(False)
-            self.preview.set_media(self._vmedia)
-            m = self._vmedia
-            m.set_muted(False)
-            m.set_volume(1.0)
-            try:
-                m.seek(int(max(0.0, t) * 1_000_000))
-            except GLib.Error:
-                pass
-            m.play()
-            self.playing = True
-            self._clip_playing = True
-            self.btn_play.text_label.set_text("pause")
-            self._syncing_scrub = True
-            self.timeline.set_playhead(t)
-            self._syncing_scrub = False
-            self.clock.set_text(f"{t:.2f} / {end:.2f}")
-            self._tick = GLib.timeout_add(50, self._on_tick)
             return
         if not self.video_path and not self.audio_path:
             return
@@ -6902,7 +6707,7 @@ class EditorWindow(Adw.ApplicationWindow):
     def _on_tick(self) -> bool:
         # Transitions shorten a proxy and audio can extend beyond the picture.
         # Its final timestamp may never reach the editable timeline's end.
-        if (self._compiled_mode or self._playthrough_playing) and self._vmedia is not None:
+        if self._playthrough_playing and self._vmedia is not None:
             error = self._vmedia.get_error()
             if error or self._vmedia.get_ended():
                 self._stop()
@@ -6911,22 +6716,6 @@ class EditorWindow(Adw.ApplicationWindow):
                 else:
                     self.timeline.set_playhead(self._program_end())
                 return False
-        if self._compiled_mode:
-            t = self._compiled_timeline_t()
-            end = self._program_end()
-            self._syncing_scrub = True
-            self.timeline.set_playhead(t)
-            self._syncing_scrub = False
-            self.clock.set_text(f"{t:.2f} / {end:.2f}")
-            if self._vmedia is not None:
-                self.preview.queue_draw()
-            if t >= end - 0.02:
-                self._stop()
-                self._syncing_scrub = True
-                self.timeline.set_playhead(end)
-                self._syncing_scrub = False
-                return False
-            return True
         if self._playthrough_playing:
             ts = self._compiled_media_timestamp_us()
             end = self._program_end()
@@ -7047,81 +6836,30 @@ class EditorWindow(Adw.ApplicationWindow):
         self._sync_grain_controls()
         self._sync_audio_volume_controls()
         busy = self._busy_rendering()
-        locked = self._editing_locked()
         has_video = bool(self.video_clips) and bool(self.video_path)
-        can_cut = False
-        if has_video and self.sel_kind == "video" and 0 <= self.sel_v < len(self.video_clips):
-            can_cut = has_touching_follower(
-                self.video_clips, self.sel_v, self._src_durs()
-            )
-        if hasattr(self, "btn_preview_cut"):
-            self.btn_preview_cut.set_sensitive(
-                has_video and can_cut and not busy and not locked
-            )
-            self.btn_preview_full.set_sensitive(has_video and not busy and not locked)
         if hasattr(self, "btn_preview_cancel"):
             self.btn_preview_cancel.set_sensitive(self._preview_rendering)
             self.btn_preview_cancel.set_visible(self._preview_rendering)
         if hasattr(self, "btn_render_preview"):
-            self.btn_render_preview.set_sensitive(has_video and not busy and not locked)
-        if hasattr(self, "btn_back_edit_preview"):
-            self.btn_back_edit_preview.set_sensitive(
-                self._compiled_mode and not self._preview_rendering
-            )
+            self.btn_render_preview.set_sensitive(has_video and not busy)
         if hasattr(self, "btn_export"):
             self.btn_export.set_sensitive(has_video and not busy)
         if hasattr(self, "btn_open_video"):
-            self.btn_open_video.set_sensitive(not locked and not busy)
-            self.btn_open_audio.set_sensitive(not locked and not busy)
+            self.btn_open_video.set_sensitive(not busy)
+            self.btn_open_audio.set_sensitive(not busy)
         if hasattr(self, "btn_clear_audio"):
-            self.btn_clear_audio.set_sensitive(bool(self.audio_path) and not locked)
+            self.btn_clear_audio.set_sensitive(bool(self.audio_path))
         if hasattr(self, "btn_fit"):
-            self.btn_fit.set_sensitive(bool(self.audio_path) and not locked)
-        if hasattr(self, "follow_in"):
-            self.follow_in.set_sensitive(not locked)
-        if hasattr(self, "in_spin"):
-            self.in_spin.set_sensitive(not locked)
-            self.out_spin.set_sensitive(not locked)
-        if hasattr(self, "aspect_buttons"):
-            for btn in self.aspect_buttons.values():
-                btn.set_sensitive(not locked)
-        if hasattr(self, "resolution_buttons"):
-            for btn in self.resolution_buttons.values():
-                btn.set_sensitive(not locked)
+            self.btn_fit.set_sensitive(bool(self.audio_path))
         self._update_history_actions()
         self._update_compiled_preview_label()
 
     def _update_compiled_preview_label(self) -> None:
         if not hasattr(self, "compiled_preview_label"):
             return
-        if self._preview_rendering:
-            self.compiled_preview_label.set_text("Rendering preview…")
-            return
-        if not self._compiled_mode:
-            self.compiled_preview_label.set_text("")
-            return
-        kind = "cut" if self._compiled_kind == "cut" else "full timeline"
         self.compiled_preview_label.set_text(
-            f"Rendered preview — editing locked ({kind})"
+            "Rendering preview…" if self._preview_rendering else ""
         )
-
-    def _invalidate_compiled_preview_if_stale(self) -> None:
-        if not self._compiled_mode or self._compiled_hash is None:
-            return
-        window = None
-        if self._compiled_kind == "cut" and getattr(self, "_compiled_window", None):
-            window = self._compiled_window
-        current = self._current_render_fingerprint(
-            kind=self._compiled_kind or "full", window=window
-        )
-        if current != self._compiled_hash:
-            self._exit_compiled_preview(
-                status="Rendered preview ended — project changed"
-            )
-
-    def _mark_compiled_stale_if_needed(self) -> None:
-        # Kept for callers; unexpected edits exit rather than leave a stale preview.
-        self._invalidate_compiled_preview_if_stale()
 
     def _on_cancel_preview_render(self, *_args: object) -> None:
         if self._preview_rendering:
@@ -7140,97 +6878,6 @@ class EditorWindow(Adw.ApplicationWindow):
         self._preview_generation += 1
         self._preview_rendering = False
         self._play_after_render = None
-
-    def _on_back_edit_preview(self, *_args: object) -> None:
-        self._exit_compiled_preview()
-
-    def _reset_compiled_preview_flags(self) -> None:
-        self._compiled_mode = False
-        self._compiled_stale = False
-        self._compiled_path = None
-        self._compiled_hash = None
-        self._compiled_kind = ""
-        self._compiled_duration = 0.0
-        self._compiled_window = None
-        self._edit_vmedia_path = None
-        if hasattr(self, "timeline"):
-            self.timeline.set_read_only(False)
-        if hasattr(self, "preview"):
-            self.preview.read_only = False
-            self.preview.set_cursor_from_name("grab")
-
-    def _exit_compiled_preview(self, *, status: str = "Back to edit") -> None:
-        was = self._compiled_mode
-        playhead = self.timeline.playhead if was else 0.0
-        restore = self._edit_vmedia_path
-        self._stop()
-        self._reset_compiled_preview_flags()
-        if not was:
-            self._sync_compiled_preview_controls()
-            return
-        if restore is not None and restore.is_file():
-            self._load_media(restore)
-            self.preview.set_blank(False)
-            self.preview.set_media(self._vmedia)
-        else:
-            self._dispose_media()
-            if 0 <= self.sel_v < len(self.video_clips):
-                item = self._clip_item(self.video_clips[self.sel_v], "video")
-                if item is not None:
-                    self._bind_video(item.id)
-        self._sync_timeline_clips()
-        end = self._program_end()
-        t = min(max(0.0, playhead), end)
-        self._syncing_scrub = True
-        self.timeline.set_playhead(t)
-        self._syncing_scrub = False
-        self.clock.set_text(f"{t:.2f} / {end:.2f}")
-        self._apply_timeline_frame(t, start_media=False)
-        self._sync_transform_controls()
-        self._sync_transition_controls()
-        self._sync_audio_volume_controls()
-        self._sync_fade_controls()
-        self._sync_compiled_preview_controls()
-        self._set_status(status)
-
-    def _enter_compiled_preview(
-        self, path: Path, *, kind: str, fingerprint: str, duration: float,
-        window: tuple[float, float] | None = None,
-    ) -> None:
-        # Stop edit-preview audio/video before compiled MediaFile playback.
-        self._stop()
-        if not self._compiled_mode:
-            self._edit_vmedia_path = self._vmedia_path
-        self._compiled_mode = True
-        self._compiled_stale = False
-        self._compiled_path = path
-        self._compiled_hash = fingerprint
-        self._compiled_kind = kind
-        self._compiled_duration = max(0.05, float(duration))
-        self._compiled_window = window
-        self.timeline.set_read_only(True)
-        self.preview.read_only = True
-        self.preview.set_cursor_from_name("default")
-        self._load_media(path)
-        if self._vmedia is not None:
-            self._vmedia.set_muted(False)
-            self._vmedia.set_volume(1.0)
-            self._vmedia.pause()
-        self.preview.set_blank(False)
-        self.preview.set_media(self._vmedia)
-        self.preview.set_transform(
-            0.0, 0.0, 1.0, *dest_size(self.aspect, self.resolution)
-        )
-        self.timeline.set_duration(self._compiled_duration)
-        self.timeline.set_playhead(0.0)
-        self.timeline.set_range(0.0, self._compiled_duration)
-        self.clock.set_text(f"0.00 / {self._compiled_duration:.2f}")
-        self._sync_transform_controls()
-        self._sync_transition_controls()
-        self._sync_audio_volume_controls()
-        self._sync_fade_controls()
-        self._sync_compiled_preview_controls()
-        self._set_status("Rendered preview — editing locked")
 
     def _start_playthrough_render(self) -> None:
         """Bake a 1:1 timeline proxy and mark its cache spans green."""
@@ -7365,164 +7012,6 @@ class EditorWindow(Adw.ApplicationWindow):
         if self._tick is not None:
             GLib.source_remove(self._tick)
         self._tick = GLib.timeout_add(50, self._on_tick)
-
-    def _on_compiled_preview(self, kind: str) -> None:
-        if self._busy_rendering() or not self.video_path or not self.video_clips:
-            return
-        src_durs = self._src_durs()
-        window: tuple[float, float] | None = None
-        v_clips = self._render_clips("video")
-        a_clips = self._render_clips("audio")
-        if kind == "cut":
-            if self.sel_kind != "video" or not 0 <= self.sel_v < len(self.video_clips):
-                self._set_status("Select a video clip with a following cut")
-                return
-            try:
-                t0, t1, _cut = selected_cut_window(
-                    self.video_clips,
-                    self.sel_v,
-                    src_durs,
-                    audio_clips=self.audio_clips,
-                )
-            except ValueError as exc:
-                self._set_status(str(exc))
-                return
-            window = (t0, t1)
-            v_clips = rebase_clips_for_window(v_clips, t0, t1, src_durs)
-            a_clips = rebase_clips_for_window(a_clips, t0, t1, src_durs)
-            if not v_clips:
-                self._set_status("Nothing to preview in that cut window")
-                return
-        fingerprint = self._current_render_fingerprint(kind=kind, window=window)
-        try:
-            out = preview_out_path(fingerprint, kind)
-            assert_preview_path_safe(out)
-        except (OSError, ValueError) as exc:
-            self._set_status(str(exc))
-            return
-        if out.is_file():
-            try:
-                info = probe(out)
-                dur = float(info.get("duration") or 0.0)
-            except ProbeError:
-                dur = 0.0
-            if dur > 0.04:
-                cleanup_preview_cache(protect=out)
-                self._enter_compiled_preview(
-                    out, kind=kind, fingerprint=fingerprint, duration=dur, window=window
-                )
-                return
-
-        self._stop()
-        self._preview_rendering = True
-        self._preview_cancel = threading.Event()
-        self._preview_generation += 1
-        generation = self._preview_generation
-        self.progress.set_fraction(0)
-        self._set_status(
-            "Rendering cut preview…" if kind == "cut" else "Rendering full preview…"
-        )
-        self._sync_compiled_preview_controls()
-
-        video = self.video_path
-        audio = self.audio_path
-        aspect = self.aspect
-        resolution = self.resolution
-        pan_x, pan_y = self.preview.pan_x, self.preview.pan_y
-        follows = self.follow_in.get_active()
-        use_soundtrack = self.use_video_soundtrack
-        media = [m.copy() for m in self.media]
-        if a_clips:
-            item = self._clip_item(a_clips[0], "audio")
-            audio = item.path if item is not None else audio
-        else:
-            audio = None
-            # Source soundtrack follows rebased video clips.
-        cancel_event = self._preview_cancel
-        # Primary video for build_cmd when clips carry media_ids.
-        prim = next((m for m in media if m.kind == "video"), None)
-        if prim is not None:
-            video = prim.path
-
-        def progress(pct: float, _state: str) -> None:
-            GLib.idle_add(self._preview_progress, generation, pct)
-
-        def work() -> None:
-            try:
-                result = run_export(
-                    video,
-                    out,
-                    audio=audio,
-                    aspect=aspect,
-                    resolution=resolution,
-                    pan_x=pan_x,
-                    pan_y=pan_y,
-                    in_s=0.0,
-                    out_s=None,
-                    audio_follows_in=follows,
-                    video_clips=v_clips,
-                    audio_clips=a_clips or None,
-                    media=media or None,
-                    use_video_soundtrack=use_soundtrack,
-                    profile=PREVIEW_PROFILE,
-                    progress=progress,
-                    cancel_event=cancel_event,
-                )
-                GLib.idle_add(
-                    self._compiled_preview_done,
-                    result,
-                    None,
-                    kind,
-                    fingerprint,
-                    window,
-                    generation,
-                )
-            except (ExportError, ProbeError, OSError, ValueError) as exc:
-                GLib.idle_add(
-                    self._compiled_preview_done,
-                    None,
-                    exc,
-                    kind,
-                    fingerprint,
-                    window,
-                    generation,
-                )
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def _compiled_preview_done(
-        self,
-        result: dict | None,
-        err: BaseException | None,
-        kind: str,
-        fingerprint: str,
-        window: tuple[float, float] | None,
-        generation: int,
-    ) -> bool:
-        if generation != self._preview_generation:
-            return False
-        self._preview_rendering = False
-        self._sync_compiled_preview_controls()
-        if self._preview_cancel.is_set() or err is not None:
-            self.progress.set_fraction(0)
-            if self._preview_cancel.is_set() or isinstance(err, ExportCancelled):
-                self._set_status("Preview render cancelled")
-            else:
-                self._set_status(str(err))
-            return False
-        if fingerprint != self._current_render_fingerprint(kind=kind, window=window):
-            self.progress.set_fraction(0)
-            self._set_status("Preview discarded because the project changed")
-            return False
-        assert result is not None
-        path = Path(result["out"])
-        dur = float((result.get("meta") or {}).get("duration") or 0.0)
-        cleanup_preview_cache(protect=path)
-        self.progress.set_fraction(1)
-        self._enter_compiled_preview(
-            path, kind=kind, fingerprint=fingerprint, duration=dur, window=window
-        )
-        return False
 
     def _on_export(self, *_args: object) -> None:
         if not self.video_path or self._busy_rendering():

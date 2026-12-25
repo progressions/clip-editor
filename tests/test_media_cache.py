@@ -104,9 +104,14 @@ class MediaCacheTest(unittest.TestCase):
                       ClipInst(start=1, out_s=1, media_id="c"),
                       ClipInst(start=6, out_s=1, media_id="d")]
         for segment in self.segments():
-            args = (self.clips, segment.render_t0, segment.render_t1, 10)
-            self.assertEqual(preview._ClipRanges(self.clips, 10).touching(*args[1:3]),
-                             preview.clips_touching_window(*args))
+            a, b = segment.render_t0, segment.render_t1
+            naive = [
+                c for c in self.clips
+                if (r := preview._clip_used_range(c, 10))
+                and r[3] > r[2] + preview.SEGMENT_MIN_S
+                and r[1] > a + 0.001 and r[0] < b - 0.001
+            ]
+            self.assertEqual(preview._ClipRanges(self.clips, 10).touching(a, b), naive)
         rows = _flatten_clips(self.clips, 10)
         self.assertEqual([(row[0], row[1], row[4]) for row in rows],
                          [(0, 1, "b"), (1, 2, "c"), (2, 6, "b"), (6, 7, "d"), (7, 10, "b")])

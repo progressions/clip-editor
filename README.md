@@ -6,8 +6,7 @@ social aspect, export one Buffer-safe H.264/AAC MP4.
 Not a kdenlive clone. No titles or codec menus.
 
 The installed application and its cache stay on local disk rather than in the
-Dropbox vault, so encode temporary files and the optional Chromium profile do
-not sync.
+Dropbox vault, so encode temporary files do not sync.
 
 Vault note: `GENNIE/Ops/clip-editor.md`.
 
@@ -24,8 +23,7 @@ makepkg -si
 
 The package installs the Python application, `/usr/bin/clip-editor`, and the
 desktop entry. It declares GTK, libadwaita, GStreamer, and FFmpeg runtime
-dependencies. Chromium is optional and is only used by the legacy `serve`
-command.
+dependencies.
 
 ### Migrating from the source launcher
 
@@ -93,8 +91,6 @@ Eagle Browse: **Shift+E** sends `--video` / `--audio` (add). **Ctrl+Shift+E** se
 
 The installed console entry point is `/usr/bin/clip-editor`; it does not use
 the source checkout, `PYTHONPATH`, or a particular working directory.
-
-Window is `http://127.0.0.1:8765/` (localhost only).
 
 ## Export contract
 

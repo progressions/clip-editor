@@ -18,7 +18,6 @@ depends=(
   'python-gobject'
 )
 makedepends=('git' 'python-build' 'python-installer' 'python-setuptools' 'python-wheel')
-optdepends=('chromium: legacy clip-editor serve --open interface')
 source=("$pkgname::git+$url.git#tag=v$pkgver")
 sha256sums=('SKIP')
 

@@ -17,8 +17,5 @@ clip-editor = "clip_editor.__main__:main"
 [tool.setuptools.packages.find]
 include = ["clip_editor*"]
 
-[tool.setuptools.package-data]
-clip_editor = ["static/*"]
-
 [tool.setuptools.dynamic]
 version = {attr = "clip_editor.__version__"}
