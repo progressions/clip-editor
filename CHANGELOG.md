@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.19.2] — 2026-12-25
+
+### Removed
+
+- Retired the legacy Chromium web UI (`server.py`, `pick.py`, `static/*`, `serve` subcommand), unreachable compiled-preview subsystem, and verified dead helpers (~2,179 net LOC).
+
 ## [0.19.1] — 2026-12-15
 
 ### Changed
@@ -246,7 +252,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 - Initial packaged release of the native GTK clip editor for Buffer-safe H.264/AAC exports.
 
-[Unreleased]: https://github.com/progressions/clip-editor/compare/v0.19.1...HEAD
+[Unreleased]: https://github.com/progressions/clip-editor/compare/v0.19.2...HEAD
+[0.19.2]: https://github.com/progressions/clip-editor/compare/v0.19.1...v0.19.2
 [0.19.1]: https://github.com/progressions/clip-editor/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/progressions/clip-editor/compare/v0.18.1...v0.19.0
 [0.18.1]: https://github.com/progressions/clip-editor/compare/v0.18.0...v0.18.1
